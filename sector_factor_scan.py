@@ -1,0 +1,406 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+sector_factor_scan.py —— 行业因子全菜单穷举扫描（穷举法·第 2 步）
+
+【用途】
+对 sector_feature_panel.py 产出的 37 个特征 × 6 个持有尺度 × 正反双向，全量
+计算 Rank IC、五分组收益、多空收益、换手成本，并做样本内/样本外切分与
+多重比较校正（规则 12）。**不下结论、不做选择**，只输出一张按门槛排序的全表。
+
+【输入】
+  reports/sector_scan_20261229/panel_features.parquet
+  reports/sector_scan_20261229/fwd_returns.parquet
+
+【输出】
+  scan_results.csv     —— 全表，每个「特征 × 尺度 × 方向」一行
+  scan_summary.md      —— 通过门槛的候选清单 + 各类淘汰原因计数
+  scan_meta.json       —— 检验总数 N、校正阈值、运行参数
+
+【关键口径】（这几条是本脚本最容易被质疑的地方，逐条交代）
+
+1. 截面 IC：每个交易日在 59 个行业横截面上算 Rank IC
+   （特征秩 vs 前瞻收益秩的 Pearson；不用 scipy，等价 Spearman）。
+   只测「同一天跨行业的排序能力」，因此日历类特征天然无效（同日同值），
+   已在面板阶段剔除。
+
+2. **重叠校正是本脚本的核心修正**。h 日持有、逐日滚动，IC 序列存在 h 阶自相关。
+   若直接用 mean/std*sqrt(N) 算 t，t 值会被系统性放大 —— 这正是此前项目中
+   "36 期算出 t=−3.4、扩到 44 期就失效"的技术原因之一。
+   本脚本一律用 **Newey-West 标准误**，滞后阶取 lag = h−1：
+       t = mean(IC) / NW_SE(IC, lag=h−1)
+   h=1 时退化为普通 t 检验；h=20 时 t 会显著收缩，这是应有的。
+
+3. 样本内 / 样本外：
+       样本内 = 2023-04-20 ~ 2025-06-30
+       样本外 = 2025-07-01 ~ 2026-12-25
+   样本外**不参与筛选**，只用于验证。任何"看完样本外再改参数重跑"的行为
+   都构成新检验，必须计入 N（规则 12 第 4 条）。
+
+4. 多重比较：全表 N 在运行时动态统计并写入 meta。
+       主判据 Bonferroni：双侧 |t| ≥ z(1 − 0.05/(2N))
+       辅判据 FDR：Benjamini-Hochberg，q=0.10
+   两者都输出，报告里必须同时给"未校正 p"与"校正后是否存活"。
+
+5. 四道门（全过才算候选）：
+       门1 样本内 |t_NW| ≥ Bonferroni 阈值
+       门2 样本外同号 且 |t_NW| ≥ 2.0
+       门3 样本内 IC_IR ≥ 0.3 且 样本内方向调整后 IC 正占比 ≥ 60%
+       门4 样本内五分组单调（组均值与组序号的秩相关 ≥ 0.8）
+   另标：样本外独立期数 < 24 的，一律打「功效不足」标记，不得进下一层。
+
+6. 成本口径：双边 10bp（与 backtest.py 的 cost_bps_per_side=10 一致）。
+   换手 = 多空两腿（Top/底组）相邻期成分变动率；成本 = 两腿换手 × 双边 10bp；
+   年化换手 = 单腿平均换手 × (244/h)。
+
+运行：& .venv\Scripts\python.exe sector_factor_scan.py
+预计：3~10 分钟
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+BASE = Path(__file__).resolve().parent
+DATA_DIR = BASE / "reports" / "sector_scan_20261229"
+SPLIT = pd.Timestamp("2025-07-01")
+MIN_OOS_PERIODS = 24
+COST_BPS_PER_SIDE = 10.0
+N_QUANTILES = 5
+FDR_Q = 0.10
+TRADING_DAYS = 244
+
+
+# ----------------------------------------------------------------------------
+# 统计工具（不依赖 scipy）
+# ----------------------------------------------------------------------------
+def nw_tstat(x: pd.Series, lag: int) -> float:
+    """Newey-West 校正后的 t 值。lag=0 时退化为普通 t。"""
+    x = x.dropna().astype(float)
+    n = len(x)
+    if n < 3:
+        return float("nan")
+    d = x - x.mean()
+    gamma0 = float((d ** 2).mean())
+    s = gamma0
+    for k in range(1, min(lag, n - 1) + 1):
+        w = 1.0 - k / (lag + 1.0)
+        gk = float((d.iloc[k:] * d.iloc[:-k].values).sum()) / n
+        s += 2.0 * w * gk
+    s = max(s, 1e-12)
+    se = math.sqrt(s / n)
+    if se <= 0:
+        return float("nan")
+    return float(x.mean() / se)
+
+
+def norm_two_sided_p(t: float) -> float:
+    """正态近似双尾 p 值（无 scipy，erfc 足够精确）。"""
+    if not np.isfinite(t):
+        return 1.0
+    return float(math.erfc(abs(t) / math.sqrt(2.0)))
+
+
+def bonferroni_crit(n_tests: int, alpha: float = 0.05) -> float:
+    """双侧 Bonferroni 临界 t（正态近似，二分反解）。"""
+    target = alpha / max(n_tests, 1)
+    lo, hi = 0.0, 8.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        if math.erfc(mid / math.sqrt(2.0)) > target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def bh_fdr(pvals, q: float = FDR_Q) -> np.ndarray:
+    """Benjamini-Hochberg，返回布尔数组（True = 通过 FDR）。"""
+    p = np.asarray(pvals, dtype=float)
+    ok = np.isfinite(p)
+    out = np.zeros(len(p), dtype=bool)
+    if ok.sum() == 0:
+        return out
+    pv = p[ok]
+    n = len(pv)
+    order = np.argsort(pv)
+    ranked = pv[order]
+    thresh = q * np.arange(1, n + 1) / n
+    hit = ranked <= thresh
+    if hit.any():
+        k = int(np.max(np.where(hit)[0]))
+        cutoff = ranked[k]
+        out[np.where(ok)[0]] = pv <= cutoff
+    return out
+
+
+def spearman(a, b) -> float:
+    """秩相关（自己算，不调 scipy）。"""
+    df = pd.DataFrame({"a": pd.Series(a).reset_index(drop=True),
+                       "b": pd.Series(b).reset_index(drop=True)}).dropna()
+    if len(df) < 3:
+        return float("nan")
+    return float(df["a"].rank().corr(df["b"].rank()))
+
+
+def md_table(df: pd.DataFrame, cols: list, floatfmt: str = "{:.4f}") -> str:
+    """自写 Markdown 表格（环境无 tabulate）。"""
+    sub = df[cols]
+    head = "| " + " | ".join(cols) + " |"
+    sep = "|" + "|".join(["---"] * len(cols)) + "|"
+    lines = [head, sep]
+    for _, row in sub.iterrows():
+        cells = []
+        for c in cols:
+            v = row[c]
+            if isinstance(v, (bool, np.bool_)):
+                cells.append("是" if v else "否")
+            elif isinstance(v, (int, np.integer)):
+                cells.append(str(int(v)))
+            elif isinstance(v, (float, np.floating)):
+                cells.append("NaN" if not np.isfinite(v) else floatfmt.format(float(v)))
+            else:
+                cells.append(str(v))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------------
+# 单个组合评估（rank 与分组由外层预算，避免重复）
+# ----------------------------------------------------------------------------
+def _turnover(membership: pd.DataFrame) -> float:
+    """单腿相邻期成分变动率（0~1）。Top/底组各算一次，用于成本与年化换手。"""
+    prev = membership.shift(1).fillna(False).astype(bool)
+    overlap = (membership & prev).sum(axis=1)
+    size = membership.sum(axis=1).replace(0, np.nan)
+    turn = (1.0 - overlap / size).dropna()
+    return float(turn.mean()) if len(turn) else float("nan")
+
+
+def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int) -> dict | None:
+    """fr = 特征秩（date×industry），q = 分箱（1..5），r = 前瞻收益矩阵。"""
+    rr = r.rank(axis=1, na_option="keep")
+    ic = fr.corrwith(rr, axis=1).dropna()
+    if len(ic) < 20:
+        return None
+
+    lag = max(horizon - 1, 0)
+    t_all = nw_tstat(ic, lag)
+
+    is_mask = ic.index < SPLIT
+    oos_mask = ic.index >= SPLIT
+    ic_is, ic_oos = ic[is_mask], ic[oos_mask]
+    t_is = nw_tstat(ic_is, lag)
+    t_oos = nw_tstat(ic_oos, lag)
+    n_oos_periods = int(len(ic_oos) / max(horizon, 1))
+
+    # 五分组：每日组内等权收益。门4（单调性）只在样本内评估，避免样本外漏进筛选。
+    gdf = pd.DataFrame({
+        f"g{g}": r.where(q == g).mean(axis=1) for g in range(1, N_QUANTILES + 1)
+    })
+    g_mean_is = gdf.loc[gdf.index < SPLIT].mean()
+    mono = spearman(list(range(1, N_QUANTILES + 1)),
+                    [g_mean_is.get(f"g{g}", np.nan) for g in range(1, N_QUANTILES + 1)])
+
+    ls = gdf[f"g{N_QUANTILES}"] - gdf["g1"]
+    top_excess = gdf[f"g{N_QUANTILES}"] - r.mean(axis=1)
+
+    # 成本：多空两腿换手各自计双边（原只计 Top 腿，会低估约一半）
+    turn_top = _turnover(q == N_QUANTILES)
+    turn_bot = _turnover(q == 1)
+    turn_mean = ((turn_top + turn_bot) / 2.0
+                 if (np.isfinite(turn_top) and np.isfinite(turn_bot)) else float("nan"))
+    turn_annual = turn_mean * (TRADING_DAYS / max(horizon, 1))
+    cost_per_period = (turn_top + turn_bot) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
+
+    ls_mean = float(ls.mean())
+    ic_mean = float(ic.mean())
+    # 门3（IC_IR / 正占比）只用样本内，与门1一致；ic_mean 仍作全样本展示列
+    ic_is_mean = float(ic_is.mean()) if len(ic_is) else float("nan")
+    ic_is_std = float(ic_is.std(ddof=1)) if len(ic_is) > 1 else float("nan")
+    ic_ir = ic_is_mean / ic_is_std if (np.isfinite(ic_is_std) and ic_is_std > 0) else float("nan")
+    ic_pos_ratio = float((ic_is > 0).mean()) if len(ic_is) else float("nan")
+
+    return {
+        "n_obs": int(len(ic)),
+        "n_oos_periods": n_oos_periods,
+        "ic_mean": ic_mean,
+        "ic_ir": ic_ir,
+        "ic_pos_ratio": ic_pos_ratio,
+        "t_all": t_all,
+        "t_is": t_is,
+        "t_oos": t_oos,
+        "ic_is": ic_is_mean,
+        "ic_oos": float(ic_oos.mean()) if len(ic_oos) else float("nan"),
+        **{f"gr{g}": float(g_mean_is.get(f"g{g}", np.nan)) for g in range(1, N_QUANTILES + 1)},
+        "monotonic": mono,
+        "top_excess": float(top_excess.mean()),
+        "ls_mean": ls_mean,
+        "ls_net": ls_mean - cost_per_period,
+        "turnover_period": turn_mean,
+        "turnover_annual": turn_annual,
+        "p_raw": norm_two_sided_p(t_is),
+    }
+
+
+def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
+    """四道门判定，返回 (是否全过, 淘汰原因)。"""
+    reasons = []
+    t_is = row.get("t_is", np.nan)
+    t_oos = row.get("t_oos", np.nan)
+    ic_ir = row.get("ic_ir", np.nan)
+    pos = row.get("ic_pos_ratio", np.nan)
+    mono = row.get("monotonic", np.nan)
+    n_oos = row.get("n_oos_periods", 0)
+
+    if not np.isfinite(t_is) or abs(t_is) < crit_t:
+        reasons.append("门1未过:样本内|t|不足")
+    if not np.isfinite(t_oos) or abs(t_oos) < 2.0:
+        reasons.append("门2未过:样本外|t|<2")
+    elif np.isfinite(t_is) and np.sign(t_is) != np.sign(t_oos):
+        reasons.append("门2未过:样本外反向")
+    if not np.isfinite(ic_ir) or ic_ir < 0.3:
+        reasons.append("门3未过:IC_IR<0.3")
+    if not np.isfinite(pos) or pos < 0.6:
+        reasons.append("门3未过:IC正占比<60%")
+    if not np.isfinite(mono) or mono < 0.8:
+        reasons.append("门4未过:分组不单调")
+    if n_oos < MIN_OOS_PERIODS:
+        reasons.append("功效不足:样本外期数<24")
+    return (len(reasons) == 0), ("通过" if not reasons else "; ".join(reasons))
+
+
+# ----------------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------------
+def main() -> int:
+    pf = DATA_DIR / "panel_features.parquet"
+    ff = DATA_DIR / "fwd_returns.parquet"
+    for p in (pf, ff):
+        if not p.exists():
+            print(f"缺少输入：{p}\n请先运行 sector_feature_panel.py")
+            return 2
+
+    panel = pd.read_parquet(pf)
+    fwd = pd.read_parquet(ff)
+    features = list(panel.columns.get_level_values(0).unique())
+    horizons = sorted(int(c.replace("fwd", "")) for c in fwd.columns.get_level_values(0).unique())
+    print(f"特征 {len(features)} 个，尺度 {horizons}，交易日 {panel.shape[0]} 行")
+
+    rows = []
+    for fi, feat in enumerate(features, 1):
+        f_raw = panel[feat]
+        if int(f_raw.notna().sum().sum()) < 5000:
+            print(f"  [{fi}/{len(features)}] {feat}: 有效值过少，跳过")
+            continue
+
+        for direction in (1, -1):
+            fv = f_raw if direction > 0 else -f_raw
+            fr = fv.rank(axis=1, na_option="keep")
+            # 分组必须等量：整数型/高度并列的因子（S1_hhll、X2_top10d10 等）用平均秩
+            # 分箱会出现整档空缺（实测空档天数占比最高 100%），故分组另用 first 打破并列。
+            fr_eq = fv.rank(axis=1, method="first", na_option="keep")
+            cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
+            rk_pct = fr_eq.div(cnt, axis=0)
+            q = np.ceil(rk_pct * N_QUANTILES).clip(1, N_QUANTILES).where(rk_pct.notna())
+
+            for h in horizons:
+                res = eval_combo(fr, q, fwd[f"fwd{h}"], h)
+                if res is None:
+                    continue
+                res.update({"feature": feat, "horizon": h, "direction": direction})
+                rows.append(res)
+
+        if fi % 5 == 0:
+            print(f"  [{fi}/{len(features)}] 已处理 {feat}")
+
+    res = pd.DataFrame(rows)
+    if res.empty:
+        print("没有产出任何结果")
+        return 3
+
+    n_tests = len(res)
+    crit_t = bonferroni_crit(n_tests)
+    fdrok = bh_fdr(res["p_raw"].to_numpy(), q=FDR_Q)
+    res["crit_t_bonferroni"] = crit_t
+    res["p_fdr_pass"] = fdrok
+
+    vs = [verdict(r, crit_t) for r in res.to_dict("records")]
+    res["pass_all"] = [v[0] for v in vs]
+    res["reason"] = [v[1] for v in vs]
+
+    res = res.sort_values(["pass_all", "t_is"], ascending=[False, False]).reset_index(drop=True)
+    cols = ["feature", "horizon", "direction", "pass_all", "reason",
+            "t_is", "t_oos", "t_all", "p_raw", "p_fdr_pass",
+            "ic_is", "ic_oos", "ic_mean", "ic_ir", "ic_pos_ratio", "monotonic",
+            "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess", "ls_mean", "ls_net",
+            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods"]
+    res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
+
+    passed = res[res["pass_all"]]
+    fail = res[~res["pass_all"]]
+    cnt: dict[str, int] = {}
+    for reason in fail["reason"].fillna(""):
+        for seg in str(reason).split("; "):
+            if seg:
+                cnt[seg] = cnt.get(seg, 0) + 1
+
+    lines = [
+        "# 行业因子穷举扫描 · 结果摘要",
+        "",
+        f"- 检验总数 N = **{n_tests}**（{len(features)} 特征 × {len(horizons)} 尺度 × 2 方向）",
+        f"- Bonferroni 临界值（α=0.05）|t| ≥ **{crit_t:.3f}**",
+        f"- FDR(q=10%) 存活：**{int(fdrok.sum())}** 个",
+        f"- 四道门全过：**{len(passed)}** 个",
+        "",
+        "## 淘汰原因分布（一行可命中多条）",
+        "",
+    ]
+    for k, v in sorted(cnt.items(), key=lambda kv: -kv[1]):
+        lines.append(f"- {k}: {v}")
+
+    lines += ["", "## 通过四道门的候选", ""]
+    if passed.empty:
+        lines.append("**无。** 全菜单 0 个组合通过四道门 —— 这是一个有效结论，不是失败。")
+    else:
+        lines.append(md_table(passed.head(30), [
+            "feature", "horizon", "direction", "t_is", "t_oos",
+            "ic_is", "ic_oos", "ic_ir", "monotonic", "ls_net", "turnover_annual"]))
+
+    lines += ["", "## 样本内 |t| 最高的 15 个（不论是否通过）", ""]
+    lines.append(md_table(res.head(15), [
+        "feature", "horizon", "direction", "t_is", "t_oos",
+        "ic_is", "ic_oos", "reason"]))
+
+    (DATA_DIR / "scan_summary.md").write_text("\n".join(lines), encoding="utf-8")
+
+    meta = {
+        "scanned_at": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "n_tests": int(n_tests),
+        "n_features": len(features),
+        "horizons": horizons,
+        "crit_t_bonferroni": round(float(crit_t), 4),
+        "fdr_q": FDR_Q,
+        "n_pass_fdr": int(fdrok.sum()),
+        "n_pass_all": int(len(passed)),
+        "split_date": str(SPLIT.date()),
+        "min_oos_periods": MIN_OOS_PERIODS,
+        "cost_bps_per_side": COST_BPS_PER_SIDE,
+        "nw_lag": "h-1",
+    }
+    (DATA_DIR / "scan_meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"\n完成：N={n_tests}，Bonferroni 临界 |t|≥{crit_t:.3f}")
+    print(f"  FDR 存活 {int(fdrok.sum())}，四门全过 {len(passed)}")
+    print(f"  输出：{DATA_DIR / 'scan_results.csv'}")
+    print(f"       {DATA_DIR / 'scan_summary.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
