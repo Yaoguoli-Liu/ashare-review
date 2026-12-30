@@ -1,8 +1,8 @@
 diff --git "a/_\347\234\213\350\277\231\351\207\214_\345\214\205\345\206\205\350\257\264\346\230\216.md" "b/_\347\234\213\350\277\231\351\207\214_\345\214\205\345\206\205\350\257\264\346\230\216.md"
-index ff85650..dbfc0a6 100644
+index ff85650..90b2232 100644
 --- "a/_\347\234\213\350\277\231\351\207\214_\345\214\205\345\206\205\350\257\264\346\230\216.md"
 +++ "b/_\347\234\213\350\277\231\351\207\214_\345\214\205\345\206\205\350\257\264\346\230\216.md"
-@@ -88,3 +88,33 @@ python -m venv .venv
+@@ -88,3 +88,46 @@ python -m venv .venv
  - `行业因子穷举扫描_结论_20261229.md`（仓库根目录，另一份单独发）——本轮结论
  - `待审\审核报告_行业因子穷举扫描.md`——你的审核意见，已逐条核对采纳
  - `待审\README_待审说明.md`——你交付时的说明
@@ -36,8 +36,121 @@ index ff85650..dbfc0a6 100644
 +
 +测试回执：`pytest -q` **101 passed**；`release_checks.py --root .` 退出码 0；分箱一致性 **0.00e+00**。测试文件 `tests/test_sector_scan_caliber.py` 从 6 项增到 11 项，但仓库里这份快照不含 `tests\` 目录，要看代码请以 patch 为准（或跟我说我贴全文）。
 +
++## 九、同日再追加（按你「建议的修订方式」第 5 条：字段名对齐）
++
++你原话是「ls_mean、cost_per_period、turnover_annual 全部基于同一组非重叠观察期」。上一节里这三个名字还挂在旧的重叠口径上，非重叠那套叫 `no_*` —— 等于两种策略共用一套字段名，也正是你说的「不要用一套参数同时解释两种策略」。这一版调过来：
++
++- **主字段 = 非重叠 h 日持有**：`ls_mean / ls_net / ls_net_annual / t_gross / t_net / win_rate / turnover_period / turnover_annual / cost_per_period / is_net / oos_net / is_n / oos_n / n_periods / phase_offset / years`
++- **旧口径 = `ov_*`**（`ov_ls_mean / ov_ls_net / ov_turnover_period / ov_turnover_annual`），只作对照，不作结论
++- CSV **46 列**；旧的重叠数值一位未动（旧表 `ls_mean` → 新表 `ov_ls_mean` 变动 0 行）
++- 判决与 IC 仍 0 行变动、四门仍 3 个；X2 净 **+0.135/+0.153/+0.445 %／期**、`t_net` 1.46/0.99/1.54
++- 测试 11 → **12 项**（新增「主字段必须是非重叠、旧口径只能带 `ov_` 前缀」），全套 **102 passed**；`release_checks` 0；图 C 一致性 **0.00e+00**
++
++两份 patch 已按本版重算（覆盖原来的同名文件）：`0d050c5_到本轮_完整diff.patch`（从你锁定的基准到本轮全部改动）、`本轮增量_78f187e_到本轮.patch`（只含 `78f187e` 之后的增量，含非重叠口径 + 字段对齐，看 M-01 用这份更省事）。
++
++
+diff --git a/check_viz_bin_consistency.py b/check_viz_bin_consistency.py
+new file mode 100644
+index 0000000..ebebcc9
+--- /dev/null
++++ b/check_viz_bin_consistency.py
+@@ -0,0 +1,94 @@
++# -*- coding: utf-8 -*-
++"""M-02 交付物：核验图 C 的五根柱子与扫描 CSV 的 gr1..gr5 是否逐位相同。
++
++数据依赖 reports/sector_scan_*/panel_features.parquet 与 fwd_returns.parquet、
++scan_results.csv，这些不在仓库里（仓库只存源码与文档）。所以本脚本：
++
++    找到数据目录 → 跑完整核验 → 通过退出 0，不一致退出 1；
++    找不到数据目录 → 打印 skip 并退出 0（CI 里不该因为没数据判失败）。
++
++另外附带一个反例演示：同一条 X2 用旧的平均秩分箱会算出什么样（说明为什么必须同源）。
++
++用法：
++    python tools/check_viz_bin_consistency.py                # 自动在 reports/ 下找
++    python tools/check_viz_bin_consistency.py <数据目录>      # 指定目录
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import sector_factor_scan as S   # noqa: E402
++import sector_factor_viz as V   # noqa: E402
++
++TOL = 1e-9
++
++
++def find_data_dir(argv: list[str]) -> Path | None:
++    if len(argv) > 1:
++        p = Path(argv[1]).resolve()
++        return p if (p / "panel_features.parquet").exists() else None
++    for base in (ROOT / "reports", Path.cwd() / "reports"):
++        if not base.exists():
++            continue
++        cands = sorted([d for d in base.glob("sector_scan_*")
++                        if (d / "panel_features.parquet").exists()])
++        if cands:
++            return cands[-1]
++    return None
++
++
++def main() -> int:
++    d = find_data_dir(sys.argv)
++    if d is None:
++        print("skip：没找到 panel_features.parquet，本核验需要扫描产物。")
++        return 0
++
++    panel = pd.read_parquet(d / "panel_features.parquet")
++    fwd = pd.read_parquet(d / "fwd_returns.parquet")
++    res = pd.read_csv(d / "scan_results.csv")
++    picks = res[res["pass_all"]].copy()
++
++    print(f"数据目录：{d}")
++    print(f"四门全过候选：{len(picks)} 个\n")
++    print("== A. 图 C（viz.group_means）vs 扫描 gr1..gr5，样本内，应逐位相同 ==")
++    ok = True
++    for _, row in picks.iterrows():
++        feat, h, dr = row["feature"], int(row["horizon"]), int(row["direction"])
++        f = panel[feat] if dr > 0 else -panel[feat]
++        r = fwd[f"fwd{h}"]
++        is_mask = np.asarray(r.index < S.SPLIT)
++        viz = V.group_means(f, r, is_mask)
++        scan = [float(row[f"gr{g}"]) * 100 for g in range(1, 6)]
++        diff = max(abs(a - b) for a, b in zip(viz, scan))
++        ok = ok and diff <= TOL
++        print(f"{feat} h={h} dir={dr:+d}: 最大差 {diff:.2e} → {'一致' if diff <= TOL else '不一致'}")
++        print("  viz :", "  ".join(f"{v:+.4f}" for v in viz))
++        print("  scan:", "  ".join(f"{v:+.4f}" for v in scan))
++
++    print("\n== B. 反例：同一条 X2 若用旧的平均秩分箱（图与表就不同源）==")
++    for h in (3, 5, 10):
++        f = -panel["X2_top10d10"]
++        r = fwd[f"fwd{h}"]
++        is_mask = np.asarray(r.index < S.SPLIT)
++        fr = f.rank(axis=1, na_option="keep")
++        cnt = fr.notna().sum(axis=1).replace(0, np.nan)
++        q_old = np.ceil(fr.div(cnt, axis=0) * 5).clip(1, 5).where(fr.notna())
++        old_is = [float(r.where(q_old == g)[is_mask].mean(axis=1).mean() * 100) for g in range(1, 6)]
++        new_is = V.group_means(f, r, is_mask)
++        print(f"\nh={h}")
++        print("  旧·平均秩·样本内:", "  ".join(f"{v:+.4f}" for v in old_is))
++        print("  新·随机并列·样本内:", "  ".join(f"{v:+.4f}" for v in new_is))
++
++    print(f"\n结论：图 C 与扫描分箱 {'完全一致（最大差 ≤ 1e-9）' if ok else '仍不一致'}")
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
 diff --git a/sector_factor_scan.py b/sector_factor_scan.py
-index a893557..56d1db2 100644
+index a893557..e5844b5 100644
 --- a/sector_factor_scan.py
 +++ b/sector_factor_scan.py
 @@ -1,6 +1,6 @@
@@ -106,7 +219,21 @@ index a893557..56d1db2 100644
      turn_mean = ((turn_top + turn_bot) / 2.0
                   if (np.isfinite(turn_top) and np.isfinite(turn_bot)) else float("nan"))
      turn_annual = turn_mean * (TRADING_DAYS / max(horizon, 1))
-@@ -247,6 +260,94 @@ def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int)
+@@ -239,14 +252,104 @@ def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int)
+         **{f"gr{g}": float(g_mean_is.get(f"g{g}", np.nan)) for g in range(1, N_QUANTILES + 1)},
+         "monotonic": mono,
+         "top_excess": float(top_excess.mean()),
+-        "ls_mean": ls_mean,
+-        "ls_net": ls_mean - cost_per_period,
+-        "turnover_period": turn_mean,
+-        "turnover_annual": turn_annual,
++        # 下面是"旧口径"（每日重叠建仓）的对照列，一律 ov_ 前缀，不进结论、不进策略描述。
++        # 策略口径统一由 eval_nonoverlap() 给出，字段名不带前缀（ls_mean/ls_net/cost_per_period 等）。
++        "ov_ls_mean": ls_mean,
++        "ov_ls_net": ls_mean - cost_per_period,
++        "ov_turnover_period": turn_mean,
++        "ov_turnover_annual": turn_annual,
+         "p_raw": norm_two_sided_p(t_is),
      }
  
  
@@ -179,29 +306,29 @@ index a893557..56d1db2 100644
 +    is_net = net[net.index < SPLIT]
 +    oos_net = net[net.index >= SPLIT]
 +    return {
-+        "no_n": n,
-+        "no_offset": offset,
-+        "no_years": round(dur / 365.25, 2),
-+        "no_ls_mean": float(ls.mean()),
-+        "no_ls_net": net_mean,
-+        "no_ls_net_annual": net_mean * n_per_year,
-+        "no_t_gross": float(ls.mean() / (ls.std(ddof=1) / np.sqrt(len(ls)))) if len(ls) > 1 and ls.std(ddof=1) > 0 else float("nan"),
-+        "no_t_net": float(t_net),
-+        "no_win": float((net > 0).mean()),
-+        "no_turnover_period": turn_mean,
-+        "no_turnover_annual": turn_mean * n_per_year,
-+        "no_cost_per_period": cost_per_period,
-+        "no_is_net": float(is_net.mean()) if len(is_net) else float("nan"),
-+        "no_oos_net": float(oos_net.mean()) if len(oos_net) else float("nan"),
-+        "no_is_n": int(len(is_net)),
-+        "no_oos_n": int(len(oos_net)),
++        "n_periods": n,
++        "phase_offset": offset,
++        "years": round(dur / 365.25, 2),
++        "ls_mean": float(ls.mean()),
++        "ls_net": net_mean,
++        "ls_net_annual": net_mean * n_per_year,
++        "t_gross": float(ls.mean() / (ls.std(ddof=1) / np.sqrt(len(ls)))) if len(ls) > 1 and ls.std(ddof=1) > 0 else float("nan"),
++        "t_net": float(t_net),
++        "win_rate": float((net > 0).mean()),
++        "turnover_period": turn_mean,
++        "turnover_annual": turn_mean * n_per_year,
++        "cost_per_period": cost_per_period,
++        "is_net": float(is_net.mean()) if len(is_net) else float("nan"),
++        "oos_net": float(oos_net.mean()) if len(oos_net) else float("nan"),
++        "is_n": int(len(is_net)),
++        "oos_n": int(len(oos_net)),
 +    }
 +
 +
  def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
      """四道门判定，返回 (是否全过, 淘汰原因)。"""
      reasons = []
-@@ -277,10 +378,6 @@ def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
+@@ -277,10 +380,6 @@ def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
  # ----------------------------------------------------------------------------
  # 主流程
  # ----------------------------------------------------------------------------
@@ -212,7 +339,7 @@ index a893557..56d1db2 100644
  def random_tiebreak_rank(df: pd.DataFrame, seed: int) -> pd.DataFrame:
      """按行（交易日）排名，并列处用固定种子的随机次序打破，返回 1..n 的秩。
  
-@@ -331,20 +428,16 @@ def main() -> int:
+@@ -331,20 +430,16 @@ def main() -> int:
  
          for direction in (1, -1):
              fv = f_raw if direction > 0 else -f_raw
@@ -237,23 +364,48 @@ index a893557..56d1db2 100644
                  res.update({"feature": feat, "horizon": h, "direction": direction})
                  rows.append(res)
  
-@@ -371,7 +464,10 @@ def main() -> int:
+@@ -370,8 +465,14 @@ def main() -> int:
+     cols = ["feature", "horizon", "direction", "pass_all", "reason",
              "t_is", "t_oos", "t_all", "p_raw", "p_fdr_pass",
              "ic_is", "ic_oos", "ic_mean", "ic_ir", "ic_pos_ratio", "monotonic",
-             "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess", "ls_mean", "ls_net",
+-            "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess", "ls_mean", "ls_net",
 -            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods"]
-+            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods",
-+            "no_n", "no_offset", "no_years", "no_ls_mean", "no_ls_net", "no_ls_net_annual",
-+            "no_t_gross", "no_t_net", "no_win", "no_turnover_period", "no_turnover_annual",
-+            "no_cost_per_period", "no_is_net", "no_oos_net", "no_is_n", "no_oos_n"]
++            "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess",
++            # 策略口径（唯一口径）：非重叠 h 日持有，收益/换手/成本在同一批调仓日上
++            "n_periods", "phase_offset", "years", "ls_mean", "ls_net", "ls_net_annual",
++            "t_gross", "t_net", "win_rate", "turnover_period", "turnover_annual",
++            "cost_per_period", "is_net", "oos_net", "is_n", "oos_n",
++            # 旧口径（每日重叠建仓）仅供比对，不作结论
++            "n_obs", "n_oos_periods", "ov_ls_mean", "ov_ls_net",
++            "ov_turnover_period", "ov_turnover_annual"]
      res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
  
      passed = res[res["pass_all"]]
-@@ -425,6 +521,7 @@ def main() -> int:
+@@ -396,13 +497,14 @@ def main() -> int:
+     for k, v in sorted(cnt.items(), key=lambda kv: -kv[1]):
+         lines.append(f"- {k}: {v}")
+ 
+-    lines += ["", "## 通过四道门的候选", ""]
++    lines += ["", "## 通过四道门的候选（策略口径 = 非重叠 h 日持有）", ""]
+     if passed.empty:
+         lines.append("**无。** 全菜单 0 个组合通过四道门 —— 这是一个有效结论，不是失败。")
+     else:
+         lines.append(md_table(passed.head(30), [
+             "feature", "horizon", "direction", "t_is", "t_oos",
+-            "ic_is", "ic_oos", "ic_ir", "monotonic", "ls_net", "turnover_annual"]))
++            "ic_is", "ic_oos", "ic_ir", "monotonic",
++            "ls_net", "t_net", "turnover_annual", "n_periods"]))
+ 
+     lines += ["", "## 样本内 |t| 最高的 15 个（不论是否通过）", ""]
+     lines.append(md_table(res.head(15), [
+@@ -425,6 +527,10 @@ def main() -> int:
          "cost_bps_per_side": COST_BPS_PER_SIDE,
          "nw_lag": "h-1",
          "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
-+        "nonoverlap": f"fixed_phase(offset=0, step=h); cost per period on same sample; entry charged as full turnover",
++        "nonoverlap": ("primary fields ls_mean/ls_net/ls_net_annual/turnover_*/cost_per_period "
++                       "= non-overlapping h-day holding, fixed phase offset=0, cost on same "
++                       "rebalance dates, entry charged as full turnover; ov_* columns are the "
++                       "legacy daily-overlap caliber kept for comparison only"),
      }
      (DATA_DIR / "scan_meta.json").write_text(
          json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -310,7 +462,7 @@ index 76055d2..1c449fa 100644
          barmode="group", height=460, template="plotly_white",
          legend=dict(orientation="h", y=-0.18),
 diff --git "a/\347\251\267\344\270\276\346\211\253\346\217\217\345\233\236\346\211\247_\347\273\231\345\215\217\344\275\234\350\200\205_20261229.md" "b/\347\251\267\344\270\276\346\211\253\346\217\217\345\233\236\346\211\247_\347\273\231\345\215\217\344\275\234\350\200\205_20261229.md"
-index 6c37977..45f8bb9 100644
+index 6c37977..cdde70d 100644
 --- "a/\347\251\267\344\270\276\346\211\253\346\217\217\345\233\236\346\211\247_\347\273\231\345\215\217\344\275\234\350\200\205_20261229.md"
 +++ "b/\347\251\267\344\270\276\346\211\253\346\217\217\345\233\236\346\211\247_\347\273\231\345\215\217\344\275\234\350\200\205_20261229.md"
 @@ -6,7 +6,11 @@
@@ -343,10 +495,10 @@ index 6c37977..45f8bb9 100644
 +| 3 日 | **21/21** | 0.90 – 1.00 | +0.074% – +0.110% |
 +| 5 日 | **21/21** | 0.90 – 1.00 | +0.160% – +0.225% |
 +| 10 日 | **21/21** | 0.90 – 1.00 | +0.379% – +0.442% |
++
++读法：X2 的单调性**不是分箱手法造出来的**——三个尺度 21/21 全过、最低 0.90。**这一行与上一版回执相反**：上一版写"3 日 20/21、有一个种子掉到 0.7"，那是昨晚的多种子脚本把尺度标签串了；0.7 实际出现在 **1 日**、种子 `20261243`。今天用独立进程对该种子复核过：1 日 0.70 / 3 日 0.90 / 5 日 0.90 / 10 日 1.00，与重跑文件逐位一致。1 日本来就不是候选（IC_IR 0.22 不过门3），所以这个 0.7 不影响判决，但话得说准。
  
 -读法：X2 的单调性**不是分箱手法造出来的**，随机化下 5 日与 10 日 21/21 全过；但 **3 日尺度在约 5% 的种子里掉到 0.7 不过门，那一行不能算稳定过关**。明细见 `reports\sector_scan_20261229\x2_tiebreak_multiseed.csv`，第一版脚本留档 `sector_factor_scan_列序分箱.py.bak`。
-+读法：X2 的单调性**不是分箱手法造出来的**——三个尺度 21/21 全过、最低 0.90。**这一行与上一版回执相反**：上一版写"3 日 20/21、有一个种子掉到 0.7"，那是昨晚的多种子脚本把尺度标签串了；0.7 实际出现在 **1 日**、种子 `20261243`。今天用独立进程对该种子复核过：1 日 0.70 / 3 日 0.90 / 5 日 0.90 / 10 日 1.00，与重跑文件逐位一致。1 日本来就不是候选（IC_IR 0.22 不过门3），所以这个 0.7 不影响判决，但话得说准。
-+
 +明细见 `reports\sector_scan_20261229\x2_tiebreak_multiseed.csv`（21 种子 × 6 尺度，126 行；旧版按每日换手成本算的那份留档为 `x2_tiebreak_multiseed_每日换手成本_20261230.csv`），分箱第一版脚本留档 `sector_factor_scan_列序分箱.py.bak`。
  
  ### 顺带：脚本目录变了
@@ -380,7 +532,7 @@ index 6c37977..45f8bb9 100644
  
  **我没有把它定为可用因子，理由三条，请你重点挑毛病：**
  
-@@ -221,6 +228,163 @@ git diff > 20261229_你的名字.patch
+@@ -221,6 +228,202 @@ git diff > 20261229_你的名字.patch
  
  ---
  
@@ -541,18 +693,58 @@ index 6c37977..45f8bb9 100644
 +
 +---
 +
++## 十、与你「建议的修订方式」逐条对齐（并按你的话改了字段名）
++
++你给的方案 A（非重叠 h 日持有）就是我第九节的做法，五条逐条对上代码；另外你最后一句「ls_mean、cost_per_period、turnover_annual 全部基于同一组非重叠观察期」，上一版我**没做到字面**——非重叠那套叫 `no_*`，而 `ls_mean/cost_per_period` 这些主名字还挂在重叠口径上，等于两种策略共用一个名字，正是你说的「不要用一套参数同时解释两种策略」。这一版调过来了。
++
++| 你的要求 | 代码位置 | 实现 |
++|---|---|---|
++| 1 预先固定调仓起始日 | `_rebalance_dates(r, horizon, offset=0)` | 在「有前瞻收益的交易日」里从首日起取，相位写死 `offset=0`，可传参复算（相位表见第九节） |
++| 2 每隔 h 个交易日形成一次组合 | 同上 `valid[offset::horizon]` | 序列两两相隔 h，持有窗口互不重叠（测试断言 `np.diff(pos) == h`） |
++| 3 只取这些调仓日对应的 h 日前瞻收益 | `eval_nonoverlap()` 的 `sub_r = r.reindex(index=reb)` | 每期一个真实持有收益，不做「每天开新仓」的日均 |
++| 4 只在这些调仓日算成分变化与双边成本 | 同函数 turnover 段 | 相邻两个调仓日成分差：`1 − \|交\|/\|本档\|`，两腿相加 `× 10bp × 2`；首期按满仓建仓计（保守） |
++| 5 三者基于同一组非重叠观察期 | 同函数后半段 | `net = ls − cost`；`turnover_annual = turnover_period × 244/h`；`n_periods` 就是期数本身，不再用 `len(ic)/h` 估算 |
++
++### 字段名的改动（本轮唯一新增改动）
++
++| 上一版（第九节） | 本版 | 含义 |
++|---|---|---|
++| `ls_mean / ls_net / turnover_period / turnover_annual / cost_per_period` | `ov_ls_mean / ov_ls_net / ov_turnover_period / ov_turnover_annual` | 旧的「每日重叠建仓」口径，**只作对照，不作结论** |
++| `no_ls_mean / no_ls_net / no_turnover_* / no_t_*` | `ls_mean / ls_net / turnover_period / turnover_annual / cost_per_period` | **主口径 = 非重叠 h 日持有**，与 `t_gross / t_net / win_rate / is_net / oos_net / n_periods` 同批观察期 |
++
++CSV 44 → **46 列**（新增 `phase_offset`、`years`；`n_obs`、`n_oos_periods` 属门2 的旧估算，保留但排在 `ov_*` 之前作历史对照）。`scan_meta.json` 的 `nonoverlap` 字段写明「主字段即非重叠口径、`ov_*` 为旧口径对照」。
++
++### 改名的验收（不是只看代码）
++
++- 旧的重叠数值一位未动：旧表 `ls_mean` → 新表 `ov_ls_mean` 变动 **0 行**；`ls_net` → `ov_ls_net` 变动 **0 行**。
++- 判决与 IC 仍逐位不变：`pass_all / t_* / p_* / ic_* / monotonic / gr1..gr5 / top_excess` 变动 **0 行**，四门仍过 3 个。
++- X2 主字段数字与第九节完全一致（数值没动，只是换了名字）：3/5/10 日净 **+0.135 / +0.153 / +0.445 %／期**，`t_net` **1.46 / 0.99 / 1.54**，`turnover_annual` 38.2 / 28.1 / 18.0 倍。
++- 测试：口径测试 11 → **12 项**（新增「主字段必须是非重叠、旧口径只能带 `ov_` 前缀」），全套 **102 passed**；`release_checks --root .` 退出码 0；图 C 一致性仍 **0.00e+00**。
++
++复算命令：
++
++```
++cd <副本目录>
++.venv\Scripts\python.exe sector_factor_scan.py            :: 32 秒，444 项，46 列
++.venv\Scripts\python.exe "C:\Users\Liu601my\Documents\ChatGTP\ashare_rotation_git\tools\check_viz_bin_consistency.py"
++.venv\Scripts\python.exe _cmp_nonoverlap.py               :: 判决不变/旧值不动/相位表 三项一起核
++```
++
++---
++
  ## 变更记录
  
  | 日期 | 变更 |
-@@ -229,3 +393,5 @@ git diff > 20261229_你的名字.patch
+@@ -229,3 +432,6 @@ git diff > 20261229_你的名字.patch
  | 2026-12-29 二次 | 第七节改写：交付方式改为 GitHub 快照仓（不再发压缩包）；回传明确为**只收差异补丁 + 测试报告，不收整包**，并附补丁命令与测试报告要求 |
  | 2026-12-29 三次 | 按你指出的矛盾修正第七节：删去"协作者交测试报告"要求（你无执行环境），改为**我执行并出报告、你出意见与 patch**；材料地址改为隔离账号的公开审阅仓 `Yaoguoli-Liu/ashare-review`；删除已失效的"快照仓可 Download ZIP"描述 |
  | 2026-12-30 四次 | 分箱并列由 `method="first"` 改为**固定种子随机 tie-break**（`TIE_SEED=20261230`）并整轮重跑 444 项：判决不变（仍是 3 个、同一因子），但**多空净收益下修**（+0.25/0.39/0.66 → **+0.15/0.30/0.58**），**3 日尺度在 21 个种子里 20 次过关、不再算稳定**；新增 B-2 小节与 21 种子稳定性表；订正一句方法论判断（分箱只影响门4，不影响 t 与 IC）；第五节第 1 问改为「按值分档是否更干净 / 随机并列算不算过度工程」 |
 +| 2026-12-30 五次 | 按第二轮审阅执行两条「必须改」：**M-01** 换手改为按持有期（`shift(horizon)`），成本口径修正后多空净再下修（+0.15/0.30/0.58 → **+0.10/0.21/0.42**，成本占毛 65%/52%/40%）；**M-02** 可视化分箱改为与扫描同源、图 C 只画样本内，一致性测试最大差 0.00e+00；**订正第四次回执一处错话**——3 日实为 21/21 全过，"0.7 那一行"是多种子脚本串尺度所致，0.7 实际在 1 日（种子 20261243，已独立进程复核）；新增第八节、`tests/test_sector_scan_caliber.py`（6 测试，全套 96 passed） |
 +| 2026-12-30 六次 | 按第三轮意见只做一件事：**M-01 重构为非重叠共同样本**——新增 `bin_quantiles()` / `_rebalance_dates()` / `eval_nonoverlap()`，每 h 个交易日一个调仓日，收益、换手、成本同在这批日期上，CSV 28→44 列（保留原重叠口径作对照）。444 行判决与 IC **逐位不变**、四门仍 3 个；X2 净收益 3/5/10 日 = **+0.135 / +0.153 / +0.445 %／期**，但**净 t = 1.46 / 0.99 / 1.54（毛 t 3.49 / 2.49 / 2.57）**，10 日相位区间 0.11–0.71。**M-02 不改算法**：抽 `group_means()` 纯函数、新增 `tools/check_viz_bin_consistency.py`（最大差 0.00e+00）、测试 6→11 项、全套 101 passed。新增第九节 |
++| 2026-12-30 七次 | 按你「建议的修订方式」校准**字段名**：主字段 `ls_mean / ls_net / cost_per_period / turnover_annual` 一律改成非重叠共同样本那一套，旧的重叠口径改为 `ov_*`（只作对照）；CSV 44→**46 列**（新增 `phase_offset`、`years`）。验收：旧重叠数值一位未动（旧 `ls_mean`→新 `ov_ls_mean` 变动 0 行）、判决与 IC 仍 0 行变动、四门仍 3 个；测试 11→**12 项**、全套 **102 passed**、`release_checks` 0、图 C 一致性 0.00e+00。新增第十节 |
 diff --git "a/\350\241\214\344\270\232\345\233\240\345\255\220\347\251\267\344\270\276\346\211\253\346\217\217_\347\273\223\350\256\272_20261229.md" "b/\350\241\214\344\270\232\345\233\240\345\255\220\347\251\267\344\270\276\346\211\253\346\217\217_\347\273\223\350\256\272_20261229.md"
 new file mode 100644
-index 0000000..0f1371b
+index 0000000..0f9741d
 --- /dev/null
 +++ "b/\350\241\214\344\270\232\345\233\240\345\255\220\347\251\267\344\270\276\346\211\253\346\217\217_\347\273\223\350\256\272_20261229.md"
 @@ -0,0 +1,262 @@
@@ -566,7 +758,7 @@ index 0000000..0f1371b
 +> 本文正文写于 12-29。其中「多空净收益 +0.25% / +0.39% / +0.66%（3/5/10 日）」经过两次口径修正后为 **+0.10% / +0.21% / +0.42%**：第一次（12-30 白天，随机 tie-break）→ +0.15 / +0.30 / +0.58；第二次（12-30 晚，换手改按持有期算，成本口径修正）→ **+0.10 / +0.21 / +0.42**。**正文 3.2 表的「多空净收益」与「年化换手」两列都是 12-29 旧口径，请勿引用**；单腿年化换手同步改为 **38.1 / 28.3 / 18.5 倍**（旧写 9.6 / 5.8 / 2.9，低估约 4–6 倍）。
 +> **一句订正**：12-30 白天我说过「3 日尺度不再算稳定过关」——**这句错了**。干净重跑 21 个种子，3/5/10 日都是 **21/21 全过、单调性最低 0.90**；0.7 那一行出现在 **1 日**尺度（种子 20261243）。所以稳定性的正确结论是：X2 三个尺度都稳过门4，但 **3 日扣完成本只剩 10bp/期、年化换手 38 倍**，实际价值低于 5 日与 10 日，不该当主尺度。
 +> **判决未变**：四门全过仍是 3 个、仍是 `X2_top10d10` 同一因子的 3 个尺度；t 值与 IC 不受分箱与成本影响，原值有效。
-+> **【12-30 深夜再修订 · 第三次口径：非重叠共同样本】** 按协作者第三轮唯一要求，净收益/换手/成本已改为**同一批调仓日上的非重叠口径**（每 h 个交易日调仓一次）：3/5/10 日多空净 **+0.13% / +0.15% / +0.44%**（毛 +0.32 / +0.38 / +0.74）。**关键一句：非重叠样本下净收益的 t 值只有 1.46 / 0.99 / 1.54，都不足 2，即扣成本后的超额在统计上不可与零区分；毛收益 t 为 3.49 / 2.49 / 2.57。** 另：10 日尺度对调仓相位敏感（各相位净收益 0.11%~0.71%，中位 0.39%），0.44 不宜当精确值引用。判决与 IC 仍未变（444 行逐位一致、四门仍 3 个）。详见回执第九节。正文其余内容不改。
++> **【12-30 深夜再修订 · 第三次口径：非重叠共同样本】** 按协作者第三轮唯一要求，净收益/换手/成本已改为**同一批调仓日上的非重叠口径**（每 h 个交易日调仓一次）：3/5/10 日多空净 **+0.13% / +0.15% / +0.44%**（毛 +0.32 / +0.38 / +0.74）。**关键一句：非重叠样本下净收益的 t 值只有 1.46 / 0.99 / 1.54，都不足 2，即扣成本后的超额在统计上不可与零区分；毛收益 t 为 3.49 / 2.49 / 2.57。** 另：10 日尺度对调仓相位敏感（各相位净收益 0.11%~0.71%，中位 0.39%），0.44 不宜当精确值引用。判决与 IC 仍未变（444 行逐位一致、四门仍 3 个）。详见回执第九节。**另：字段名已对齐——`ls_mean / ls_net / cost_per_period / turnover_annual` 现在就是这套非重叠口径，旧的每日重叠口径改为 `ov_*` 只作对照。** 正文其余内容不改。
 +> 修订过程见 `Projects\A股行业轮动\笔记\tie-break重跑_20261230.md`、`m01_m02修订_20261230.md` 与回执第二节 B-2、第八节。正文其余内容不改。
 +
 +---

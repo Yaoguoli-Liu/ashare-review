@@ -252,10 +252,12 @@ def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int)
         **{f"gr{g}": float(g_mean_is.get(f"g{g}", np.nan)) for g in range(1, N_QUANTILES + 1)},
         "monotonic": mono,
         "top_excess": float(top_excess.mean()),
-        "ls_mean": ls_mean,
-        "ls_net": ls_mean - cost_per_period,
-        "turnover_period": turn_mean,
-        "turnover_annual": turn_annual,
+        # 下面是"旧口径"（每日重叠建仓）的对照列，一律 ov_ 前缀，不进结论、不进策略描述。
+        # 策略口径统一由 eval_nonoverlap() 给出，字段名不带前缀（ls_mean/ls_net/cost_per_period 等）。
+        "ov_ls_mean": ls_mean,
+        "ov_ls_net": ls_mean - cost_per_period,
+        "ov_turnover_period": turn_mean,
+        "ov_turnover_annual": turn_annual,
         "p_raw": norm_two_sided_p(t_is),
     }
 
@@ -329,22 +331,22 @@ def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
     is_net = net[net.index < SPLIT]
     oos_net = net[net.index >= SPLIT]
     return {
-        "no_n": n,
-        "no_offset": offset,
-        "no_years": round(dur / 365.25, 2),
-        "no_ls_mean": float(ls.mean()),
-        "no_ls_net": net_mean,
-        "no_ls_net_annual": net_mean * n_per_year,
-        "no_t_gross": float(ls.mean() / (ls.std(ddof=1) / np.sqrt(len(ls)))) if len(ls) > 1 and ls.std(ddof=1) > 0 else float("nan"),
-        "no_t_net": float(t_net),
-        "no_win": float((net > 0).mean()),
-        "no_turnover_period": turn_mean,
-        "no_turnover_annual": turn_mean * n_per_year,
-        "no_cost_per_period": cost_per_period,
-        "no_is_net": float(is_net.mean()) if len(is_net) else float("nan"),
-        "no_oos_net": float(oos_net.mean()) if len(oos_net) else float("nan"),
-        "no_is_n": int(len(is_net)),
-        "no_oos_n": int(len(oos_net)),
+        "n_periods": n,
+        "phase_offset": offset,
+        "years": round(dur / 365.25, 2),
+        "ls_mean": float(ls.mean()),
+        "ls_net": net_mean,
+        "ls_net_annual": net_mean * n_per_year,
+        "t_gross": float(ls.mean() / (ls.std(ddof=1) / np.sqrt(len(ls)))) if len(ls) > 1 and ls.std(ddof=1) > 0 else float("nan"),
+        "t_net": float(t_net),
+        "win_rate": float((net > 0).mean()),
+        "turnover_period": turn_mean,
+        "turnover_annual": turn_mean * n_per_year,
+        "cost_per_period": cost_per_period,
+        "is_net": float(is_net.mean()) if len(is_net) else float("nan"),
+        "oos_net": float(oos_net.mean()) if len(oos_net) else float("nan"),
+        "is_n": int(len(is_net)),
+        "oos_n": int(len(oos_net)),
     }
 
 
@@ -463,11 +465,14 @@ def main() -> int:
     cols = ["feature", "horizon", "direction", "pass_all", "reason",
             "t_is", "t_oos", "t_all", "p_raw", "p_fdr_pass",
             "ic_is", "ic_oos", "ic_mean", "ic_ir", "ic_pos_ratio", "monotonic",
-            "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess", "ls_mean", "ls_net",
-            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods",
-            "no_n", "no_offset", "no_years", "no_ls_mean", "no_ls_net", "no_ls_net_annual",
-            "no_t_gross", "no_t_net", "no_win", "no_turnover_period", "no_turnover_annual",
-            "no_cost_per_period", "no_is_net", "no_oos_net", "no_is_n", "no_oos_n"]
+            "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess",
+            # 策略口径（唯一口径）：非重叠 h 日持有，收益/换手/成本在同一批调仓日上
+            "n_periods", "phase_offset", "years", "ls_mean", "ls_net", "ls_net_annual",
+            "t_gross", "t_net", "win_rate", "turnover_period", "turnover_annual",
+            "cost_per_period", "is_net", "oos_net", "is_n", "oos_n",
+            # 旧口径（每日重叠建仓）仅供比对，不作结论
+            "n_obs", "n_oos_periods", "ov_ls_mean", "ov_ls_net",
+            "ov_turnover_period", "ov_turnover_annual"]
     res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
 
     passed = res[res["pass_all"]]
@@ -492,13 +497,14 @@ def main() -> int:
     for k, v in sorted(cnt.items(), key=lambda kv: -kv[1]):
         lines.append(f"- {k}: {v}")
 
-    lines += ["", "## 通过四道门的候选", ""]
+    lines += ["", "## 通过四道门的候选（策略口径 = 非重叠 h 日持有）", ""]
     if passed.empty:
         lines.append("**无。** 全菜单 0 个组合通过四道门 —— 这是一个有效结论，不是失败。")
     else:
         lines.append(md_table(passed.head(30), [
             "feature", "horizon", "direction", "t_is", "t_oos",
-            "ic_is", "ic_oos", "ic_ir", "monotonic", "ls_net", "turnover_annual"]))
+            "ic_is", "ic_oos", "ic_ir", "monotonic",
+            "ls_net", "t_net", "turnover_annual", "n_periods"]))
 
     lines += ["", "## 样本内 |t| 最高的 15 个（不论是否通过）", ""]
     lines.append(md_table(res.head(15), [
@@ -521,7 +527,10 @@ def main() -> int:
         "cost_bps_per_side": COST_BPS_PER_SIDE,
         "nw_lag": "h-1",
         "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
-        "nonoverlap": f"fixed_phase(offset=0, step=h); cost per period on same sample; entry charged as full turnover",
+        "nonoverlap": ("primary fields ls_mean/ls_net/ls_net_annual/turnover_*/cost_per_period "
+                       "= non-overlapping h-day holding, fixed phase offset=0, cost on same "
+                       "rebalance dates, entry charged as full turnover; ov_* columns are the "
+                       "legacy daily-overlap caliber kept for comparison only"),
     }
     (DATA_DIR / "scan_meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
