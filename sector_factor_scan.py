@@ -286,6 +286,40 @@ def _rebalance_dates(r: pd.DataFrame, horizon: int, offset: int = 0) -> pd.Datet
     return valid[offset::horizon]
 
 
+def nonoverlap_frame(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
+                     offset: int = 0) -> pd.DataFrame | None:
+    """非重叠 h 日持有的逐期明细：index = 调仓日，列 = 两腿收益、两腿换手、成本、净。
+
+    抽成独立函数有两个用处：① 逐期序列可以直接落盘，让别人拿它自己复算均值、t、胜率；
+    ② eval_nonoverlap 只做统计，不再自己拼日期，避免"收益一套日期、换手另一套日期"。
+    """
+    reb = _rebalance_dates(r, horizon, offset)
+    if len(reb) < 8:
+        return None
+    sub_q = q.reindex(index=reb, columns=r.columns)
+    sub_r = r.reindex(index=reb, columns=r.columns)
+
+    g1 = sub_r.where(sub_q == 1).mean(axis=1)
+    g5 = sub_r.where(sub_q == N_QUANTILES).mean(axis=1)
+    keep = g1.notna() & g5.notna()     # 某档当日空档 / 该日收益全缺 → 整期剔除
+    if int(keep.sum()) < 8:
+        return None
+    sub_q = sub_q.loc[keep]
+
+    out = pd.DataFrame({"g1": g1[keep], "g5": g5[keep]})
+    out["ls"] = out["g5"] - out["g1"]
+    for k, name in ((N_QUANTILES, "turn_top"), (1, "turn_bot")):
+        m = (sub_q == k).fillna(False).astype(bool)
+        prev = m.shift(1).fillna(False).astype(bool)
+        overlap = (m & prev).sum(axis=1)
+        size = m.sum(axis=1).replace(0, np.nan)
+        out[name] = (1.0 - overlap / size).fillna(0.0)
+    out["turn"] = (out["turn_top"] + out["turn_bot"]) / 2.0
+    out["cost"] = (out["turn_top"] + out["turn_bot"]) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
+    out["net"] = out["ls"] - out["cost"]
+    return out
+
+
 def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
                     offset: int = 0) -> dict:
     """非重叠 h 日持有策略：每 h 个交易日调仓一次，收益 / 换手 / 成本同在一个样本上。
@@ -294,34 +328,18 @@ def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
       - eval_combo 的 ls 是"每天开一个新仓、持有 h 天"的重叠均值，成本却是按一个
         持有期收的——两者样本不同；
       - 这里只在调仓日上取值，每期收益是 [t, t+h] 的真实持有收益，相邻两期不重叠，
-        换手是相邻两个调仓日的成分差异，成本逐期扣。n 就是真实期数，不再除以 h 估算。
+        换手是相邻两个调仓日的成分差异，成本逐期扣。n 就是真实期数，不再除以 h 估算；
+      - 收益、换手、成本的日期集合完全一致（由 nonoverlap_frame 的 keep 过滤保证）。
     首期按"从空仓建仓"处理：两腿换手各记 1.0（满仓买入），故首期成本偏高，属保守。
     """
-    reb = _rebalance_dates(r, horizon, offset)
-    n_reb = len(reb)
-    if n_reb < 8:
+    f = nonoverlap_frame(q, r, horizon, offset)
+    if f is None:
         return {}
-    sub_q = q.reindex(index=reb, columns=r.columns)
-    sub_r = r.reindex(index=reb, columns=r.columns)
-
-    g_ret = pd.DataFrame({f"g{k}": sub_r.where(sub_q == k).mean(axis=1)
-                          for k in range(1, N_QUANTILES + 1)})
-    ls = (g_ret[f"g{N_QUANTILES}"] - g_ret["g1"]).dropna()
-    if len(ls) < 8:
-        return {}
-
-    turn = {}
-    for g in (N_QUANTILES, 1):
-        m = (sub_q == g).fillna(False).astype(bool)
-        prev = m.shift(1).fillna(False).astype(bool)
-        overlap = (m & prev).sum(axis=1)
-        size = m.sum(axis=1).replace(0, np.nan)
-        turn[g] = float((1.0 - overlap / size).dropna().mean())
-    turn_mean = (turn[N_QUANTILES] + turn[1]) / 2.0
-    cost_per_period = (turn[N_QUANTILES] + turn[1]) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
-
-    net = ls - cost_per_period
-    n = int(len(net))
+    ls = f["ls"]
+    net = f["net"]
+    n = int(len(f))
+    turn_mean = float(f["turn"].mean())
+    cost_per_period = float(f["cost"].mean())
     net_mean = float(net.mean())
     net_std = float(net.std(ddof=1)) if n > 1 else float("nan")
     t_net = net_mean / (net_std / np.sqrt(n)) if (np.isfinite(net_std) and net_std > 0) else float("nan")
@@ -476,6 +494,22 @@ def main() -> int:
     res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
 
     passed = res[res["pass_all"]]
+    # 候选组合的逐期明细落盘：别人可以拿这份序列自己复算均值 / t / 胜率 / 换手，不用信汇总
+    series = []
+    for _, row in passed.iterrows():
+        feat, h, drc = row["feature"], int(row["horizon"]), int(row["direction"])
+        fv2 = panel[feat] if drc > 0 else -panel[feat]
+        fr2 = nonoverlap_frame(bin_quantiles(fv2), fwd[f"fwd{h}"], h)
+        if fr2 is None:
+            continue
+        fr2 = fr2.copy()
+        fr2["feature"], fr2["horizon"], fr2["direction"] = feat, h, drc
+        series.append(fr2)
+    if series:
+        pd.concat(series).reset_index().rename(
+            columns={"index": "rebalance_date"}).to_csv(
+            DATA_DIR / "nonoverlap_series.csv", index=False, encoding="utf-8-sig")
+
     fail = res[~res["pass_all"]]
     cnt: dict[str, int] = {}
     for reason in fail["reason"].fillna(""):
@@ -526,6 +560,7 @@ def main() -> int:
         "min_oos_periods": MIN_OOS_PERIODS,
         "cost_bps_per_side": COST_BPS_PER_SIDE,
         "nw_lag": "h-1",
+        "nonoverlap_series": "nonoverlap_series.csv = 四门全过候选的逐期明细（调仓日/两腿收益/换手/成本/净），供独立复算",
         "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
         "nonoverlap": ("primary fields ls_mean/ls_net/ls_net_annual/turnover_*/cost_per_period "
                        "= non-overlapping h-day holding, fixed phase offset=0, cost on same "

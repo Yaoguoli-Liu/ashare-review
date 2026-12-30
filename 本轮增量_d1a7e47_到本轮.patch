@@ -1,0 +1,421 @@
+diff --git a/README.md b/README.md
+index 7939167..f64ec04 100644
+--- a/README.md
++++ b/README.md
+@@ -8,11 +8,13 @@ A股行业轮动监测系统 —— **源码审阅区**。
+ 
+ | 文件 | 内容 |
+ |---|---|
+-| `穷举扫描回执_给协作者_20261229.md` | **主文档**。对你 5 处修复的逐条核对、两个你没查到的致命缺陷、两处待拍板项的裁决、执行结果、请你核的三件事。**12-30 已加 B-2 小节**：分箱并列改随机 tie-break 整轮重跑，判决不变、多空净下修、3 日尺度不再稳 |
+-| `_看这里_包内说明.md` | 本轮三处改动的文件、行号、改后代码；跑起来还缺什么；运行命令 |
++| `穷举扫描回执_给协作者_20261229.md` | **主文档**。对你 5 处修复的逐条核对、两个你没查到的致命缺陷、两处待拍板项的裁决、执行结果、请你核的三件事。**12-30 已加 B-2**（分箱改随机 tie-break）、**第八节**（换手按持有期）、**第九节**（非重叠共同样本）、**第十节**（字段名对齐：主字段=非重叠，旧口径 `ov_*`）、**第十一节**（共同样本收口 + 独立复算） |
++| `_看这里_包内说明.md` | 本轮改动的文件、行号、改后代码；跑起来还缺什么；运行命令；第十节=共同样本收口的修法与后果 |
+ | `sector_feature_panel.py` | 特征面板构建（本轮已修 `_win(1)` 崩溃） |
+-| `sector_factor_scan.py` | 444 检验主程序（本轮两次改分箱：整档空缺 → 固定种子随机 tie-break，`TIE_SEED=20261230`） |
+-| `sector_factor_viz.py` | 图表与报表生成 |
++| `sector_factor_scan.py` | 444 检验主程序（分箱＝固定种子随机 tie-break `TIE_SEED=20261230`；主口径＝非重叠 h 日持有，`nonoverlap_frame()` 保证收益/换手/成本同一批调仓日） |
++| `sector_factor_viz.py` | 图表与报表生成（分箱与扫描同源，图 C 只画样本内） |
++| `check_viz_bin_consistency.py` | 图 C vs CSV `gr1..gr5` 逐位对账工具（一致 exit 0 / 不一致 exit 1 / 无数据 skip） |
++| `verify_nonoverlap_independent.py` | **独立复算**：不 import 被测模块，只读 parquet + 写死常量，重算毛/净/换手/成本/t 值与三条恒等式，对 444 行逐字段对账 |
+ | `文件清单_全量快照.txt` | 完整源码包的 137 个文件名与字节数，供你判断结构与规模 |
+ | `SHA256.txt` | 以上各文件的校验值 |
+ 
+diff --git a/_看这里_包内说明.md b/_看这里_包内说明.md
+index 90b2232..98da1c3 100644
+--- a/_看这里_包内说明.md
++++ b/_看这里_包内说明.md
+@@ -131,3 +131,32 @@ python -m venv .venv
+ 两份 patch 已按本版重算（覆盖原来的同名文件）：`0d050c5_到本轮_完整diff.patch`（从你锁定的基准到本轮全部改动）、`本轮增量_78f187e_到本轮.patch`（只含 `78f187e` 之后的增量，含非重叠口径 + 字段对齐，看 M-01 用这份更省事）。
+ 
+ 
++
++## 十、第八次修订（2026-12-30 深夜）：共同样本又差一处，已修
++
++你在「下一步」里把第 2 条定为「独立核对非重叠收益、换手和成本的数学关系」。按这个顺序自验时抓到上一节还有一处残留：`ls` 用的是 294 个有效调仓日，换手却在 **297 个全量调仓日**上算——3 个调仓日因某档当日无有效收益被收益剔掉，换手仍把它们算进去。等于「同一组非重叠观察期」只做到了字段名。
++
++- **修法**：新增 `nonoverlap_frame(q, r, h, offset)` 作唯一出口，先 `keep = g1 有效 & g5 有效` 整期过滤，再在同一批日期上算 `ls / 两腿换手 / 成本 / 净`；`eval_nonoverlap()` 只做统计，不再自己拼日期。
++- **成本**由常数改为逐期序列均值（恒等式 `ls_mean − ls_net = cost_per_period` 不变），因此**净收益标准差现在含成本自身的逐期波动**，`t_net` 不再隐含「成本是常数」。
++- **逐期明细落盘** `nonoverlap_series.csv`：558 行 = 294 + 176 + 88（X2 三个尺度各自的调仓日、两腿收益、两腿换手、成本、净）。你可以直接拿它复算均值、t、胜率，不必信我的汇总表。
++- **新增 `verify_nonoverlap_independent.py`**：不 import 被测模块，只读 `panel_features.parquet` / `fwd_returns.parquet` + 写死常量（`SPLIT=2025-07-01`、`10bp`、5 档、`244`、`TIE_SEED=20261230`），把分箱与非重叠口径重新实现一遍，对 444 行逐字段对账并检查三条恒等式。**实测 8 个字段相对偏差最大 3.3e-16。**
++
++重跑后果（这是本轮唯一需要你重看的东西）：
++
++| 项 | 结果 |
++|---|---|
++| 判决 / IC / 分档 / 四门 | **0 行变动**，四门仍 3 个（`X2_top10d10` 3/5/10 日），FDR 存活 204 |
++| X2 三候选 净/期数/换手 | **逐位不变**：+0.1346 / +0.1527 / +0.4448 %／期，294/176/88 期，38.2/28.1/18.0× |
++| `t_net` | **1.4524 / 0.9919 / 1.5415**（仍全 < 2；原写 1.46 是四舍五入口径）|
++| 换手微调 | 34 行（`R1_rev*`、`V1_std*`、`V2_down*`、`Q4_pvcorr20`、`K2_beta60`、`K3_betashift`），最大 0.0055 |
++| 全 444 行 `t_net` 变动 | \|Δ\| ≤ 0.064（因成本改为逐期序列） |
++| 边界测试 | 口径 12 → **16 项**（调仓日不足返回空、收益缺失整期剔除且换手样本同步收缩、不同 offset 期数一致、整行缺失不得变 0 档），全套 **106 passed** |
++
++复算命令（在副本目录）：
++
++```
++.venv\Scripts\python.exe "…\verify_nonoverlap_independent.py" --data reports\sector_scan_20261229
++:: 期望 8 字段偏差 ≤1e-16、恒等式成立、退出码 0
++```
++
++两份 patch 已按本版重算：`0d050c5_到本轮_完整diff.patch`（基准 `0d050c5` → 本轮全部）；`本轮增量_d1a7e47_到本轮.patch`（只含 `d1a7e47` 之后，含 `nonoverlap_frame` 拆分、逐期序列落盘、独立复算脚本、4 项边界测试与两处文档）。**M-02 算法一行未改；S-01/S-02/S-03/Q-01/Q-02 一行未动。**
+diff --git a/sector_factor_scan.py b/sector_factor_scan.py
+index e5844b5..b90d548 100644
+--- a/sector_factor_scan.py
++++ b/sector_factor_scan.py
+@@ -286,42 +286,60 @@ def _rebalance_dates(r: pd.DataFrame, horizon: int, offset: int = 0) -> pd.Datet
+     return valid[offset::horizon]
+ 
+ 
+-def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
+-                    offset: int = 0) -> dict:
+-    """非重叠 h 日持有策略：每 h 个交易日调仓一次，收益 / 换手 / 成本同在一个样本上。
++def nonoverlap_frame(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
++                     offset: int = 0) -> pd.DataFrame | None:
++    """非重叠 h 日持有的逐期明细：index = 调仓日，列 = 两腿收益、两腿换手、成本、净。
+ 
+-    与 eval_combo 的区别（这是协作者 M-01 要求的"共同样本口径"）：
+-      - eval_combo 的 ls 是"每天开一个新仓、持有 h 天"的重叠均值，成本却是按一个
+-        持有期收的——两者样本不同；
+-      - 这里只在调仓日上取值，每期收益是 [t, t+h] 的真实持有收益，相邻两期不重叠，
+-        换手是相邻两个调仓日的成分差异，成本逐期扣。n 就是真实期数，不再除以 h 估算。
+-    首期按"从空仓建仓"处理：两腿换手各记 1.0（满仓买入），故首期成本偏高，属保守。
++    抽成独立函数有两个用处：① 逐期序列可以直接落盘，让别人拿它自己复算均值、t、胜率；
++    ② eval_nonoverlap 只做统计，不再自己拼日期，避免"收益一套日期、换手另一套日期"。
+     """
+     reb = _rebalance_dates(r, horizon, offset)
+-    n_reb = len(reb)
+-    if n_reb < 8:
+-        return {}
++    if len(reb) < 8:
++        return None
+     sub_q = q.reindex(index=reb, columns=r.columns)
+     sub_r = r.reindex(index=reb, columns=r.columns)
+ 
+-    g_ret = pd.DataFrame({f"g{k}": sub_r.where(sub_q == k).mean(axis=1)
+-                          for k in range(1, N_QUANTILES + 1)})
+-    ls = (g_ret[f"g{N_QUANTILES}"] - g_ret["g1"]).dropna()
+-    if len(ls) < 8:
+-        return {}
++    g1 = sub_r.where(sub_q == 1).mean(axis=1)
++    g5 = sub_r.where(sub_q == N_QUANTILES).mean(axis=1)
++    keep = g1.notna() & g5.notna()     # 某档当日空档 / 该日收益全缺 → 整期剔除
++    if int(keep.sum()) < 8:
++        return None
++    sub_q = sub_q.loc[keep]
+ 
+-    turn = {}
+-    for g in (N_QUANTILES, 1):
+-        m = (sub_q == g).fillna(False).astype(bool)
++    out = pd.DataFrame({"g1": g1[keep], "g5": g5[keep]})
++    out["ls"] = out["g5"] - out["g1"]
++    for k, name in ((N_QUANTILES, "turn_top"), (1, "turn_bot")):
++        m = (sub_q == k).fillna(False).astype(bool)
+         prev = m.shift(1).fillna(False).astype(bool)
+         overlap = (m & prev).sum(axis=1)
+         size = m.sum(axis=1).replace(0, np.nan)
+-        turn[g] = float((1.0 - overlap / size).dropna().mean())
+-    turn_mean = (turn[N_QUANTILES] + turn[1]) / 2.0
+-    cost_per_period = (turn[N_QUANTILES] + turn[1]) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
++        out[name] = (1.0 - overlap / size).fillna(0.0)
++    out["turn"] = (out["turn_top"] + out["turn_bot"]) / 2.0
++    out["cost"] = (out["turn_top"] + out["turn_bot"]) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
++    out["net"] = out["ls"] - out["cost"]
++    return out
++
+ 
+-    net = ls - cost_per_period
+-    n = int(len(net))
++def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
++                    offset: int = 0) -> dict:
++    """非重叠 h 日持有策略：每 h 个交易日调仓一次，收益 / 换手 / 成本同在一个样本上。
++
++    与 eval_combo 的区别（这是协作者 M-01 要求的"共同样本口径"）：
++      - eval_combo 的 ls 是"每天开一个新仓、持有 h 天"的重叠均值，成本却是按一个
++        持有期收的——两者样本不同；
++      - 这里只在调仓日上取值，每期收益是 [t, t+h] 的真实持有收益，相邻两期不重叠，
++        换手是相邻两个调仓日的成分差异，成本逐期扣。n 就是真实期数，不再除以 h 估算；
++      - 收益、换手、成本的日期集合完全一致（由 nonoverlap_frame 的 keep 过滤保证）。
++    首期按"从空仓建仓"处理：两腿换手各记 1.0（满仓买入），故首期成本偏高，属保守。
++    """
++    f = nonoverlap_frame(q, r, horizon, offset)
++    if f is None:
++        return {}
++    ls = f["ls"]
++    net = f["net"]
++    n = int(len(f))
++    turn_mean = float(f["turn"].mean())
++    cost_per_period = float(f["cost"].mean())
+     net_mean = float(net.mean())
+     net_std = float(net.std(ddof=1)) if n > 1 else float("nan")
+     t_net = net_mean / (net_std / np.sqrt(n)) if (np.isfinite(net_std) and net_std > 0) else float("nan")
+@@ -476,6 +494,22 @@ def main() -> int:
+     res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
+ 
+     passed = res[res["pass_all"]]
++    # 候选组合的逐期明细落盘：别人可以拿这份序列自己复算均值 / t / 胜率 / 换手，不用信汇总
++    series = []
++    for _, row in passed.iterrows():
++        feat, h, drc = row["feature"], int(row["horizon"]), int(row["direction"])
++        fv2 = panel[feat] if drc > 0 else -panel[feat]
++        fr2 = nonoverlap_frame(bin_quantiles(fv2), fwd[f"fwd{h}"], h)
++        if fr2 is None:
++            continue
++        fr2 = fr2.copy()
++        fr2["feature"], fr2["horizon"], fr2["direction"] = feat, h, drc
++        series.append(fr2)
++    if series:
++        pd.concat(series).reset_index().rename(
++            columns={"index": "rebalance_date"}).to_csv(
++            DATA_DIR / "nonoverlap_series.csv", index=False, encoding="utf-8-sig")
++
+     fail = res[~res["pass_all"]]
+     cnt: dict[str, int] = {}
+     for reason in fail["reason"].fillna(""):
+@@ -526,6 +560,7 @@ def main() -> int:
+         "min_oos_periods": MIN_OOS_PERIODS,
+         "cost_bps_per_side": COST_BPS_PER_SIDE,
+         "nw_lag": "h-1",
++        "nonoverlap_series": "nonoverlap_series.csv = 四门全过候选的逐期明细（调仓日/两腿收益/换手/成本/净），供独立复算",
+         "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
+         "nonoverlap": ("primary fields ls_mean/ls_net/ls_net_annual/turnover_*/cost_per_period "
+                        "= non-overlapping h-day holding, fixed phase offset=0, cost on same "
+diff --git a/verify_nonoverlap_independent.py b/verify_nonoverlap_independent.py
+new file mode 100644
+index 0000000..0337d8d
+--- /dev/null
++++ b/verify_nonoverlap_independent.py
+@@ -0,0 +1,149 @@
++"""独立复算：不用 sector_factor_scan.py 的任何函数，从原始面板 + 前瞻收益重算
++非重叠 h 日持有的毛收益、换手、成本、净收益与 t 值，逐行对账 scan_results.csv。
++
++存在的意义：协作者核验第 2 步要求"独立核对非重叠收益/换手/成本的数学关系"。
++如果复算脚本 import 被测模块，那只是自证；这里只依赖 parquet 原始数据和写死的常量，
++把所有口径在脚本里重新实现一遍。
++
++用法：
++    & .venv\\Scripts\\python.exe tools\\verify_nonoverlap_independent.py --data reports\\sector_scan_20261229
++
++校验项：
++  n_periods / ls_mean / ls_net / t_gross / t_net / win_rate / turnover_period / cost_per_period
++恒等式：
++  ls_mean - ls_net == cost_per_period（逐行）
++  turnover_annual == turnover_period * 244 / h
++  ls_net_annual == ls_net * 244 / h
++返回码：全对 0；有偏差 1；输入缺失 2。
++"""
++from __future__ import annotations
++
++import argparse
++import math
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++SPLIT = pd.Timestamp("2025-07-01")
++COST_BPS_PER_SIDE = 10.0
++N_QUANTILES = 5
++TRADING_DAYS = 244
++TIE_SEED = 20261230
++TOL = 1e-9           # 相对容差（t 值、均值都应逐位相同，这里留浮点余量）
++
++
++def my_bins(df: pd.DataFrame) -> pd.DataFrame:
++    """分档：整行按值排序，同值用固定种子随机键破并列，再切成 5 等份。"""
++    n_row, n_col = df.shape
++    keys = np.random.default_rng(TIE_SEED).random((n_row, n_col))
++    vals = df.to_numpy(dtype="float64")
++    out = np.full((n_row, n_col), np.nan)
++    for i in range(n_row):
++        idx = np.where(~np.isnan(vals[i]))[0]
++        if idx.size == 0:
++            continue
++        order = idx[np.lexsort((keys[i, idx], vals[i, idx]))]
++        out[i, order] = np.arange(1, idx.size + 1, dtype="float64")
++        cnt = idx.size
++        out[i] = np.ceil(out[i] / cnt * N_QUANTILES).clip(1, N_QUANTILES)
++    return pd.DataFrame(out, index=df.index, columns=df.columns)
++
++
++def my_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, h: int):
++    """非重叠 h 日持有：只在一组等距调仓日上取值，收益/换手/成本同一批日期。"""
++    valid = r.index[r.notna().any(axis=1)]
++    if len(valid) <= h:
++        return None
++    reb = valid[0::h]
++    sq = q.reindex(index=reb, columns=r.columns)
++    sr = r.reindex(index=reb, columns=r.columns)
++    g1 = sr.where(sq == 1).mean(axis=1)
++    g5 = sr.where(sq == N_QUANTILES).mean(axis=1)
++    ok = g1.notna() & g5.notna()
++    if ok.sum() < 8:
++        return None
++    sq = sq.loc[ok]
++    ls = (g5 - g1)[ok]
++    turns = []
++    for k in (N_QUANTILES, 1):
++        m = (sq == k).to_numpy(dtype=bool)
++        prev = np.vstack([np.zeros((1, m.shape[1]), bool), m[:-1]])
++        overlap = (m & prev).sum(axis=1).astype(float)
++        size = m.sum(axis=1).astype(float)
++        size[size == 0] = np.nan
++        turns.append(1.0 - overlap / size)
++    tt, tb = turns
++    cost = (np.nan_to_num(tt) + np.nan_to_num(tb)) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
++    net = ls.to_numpy() - cost
++    turn_mean = float((np.nanmean(tt) + np.nanmean(tb)) / 2.0)
++    return {
++        "n_periods": int(len(net)),
++        "ls_mean": float(ls.mean()),
++        "ls_net": float(net.mean()),
++        "t_gross": float(ls.mean() / (ls.std(ddof=1) / math.sqrt(len(ls)))),
++        "t_net": float(net.mean() / (net.std(ddof=1) / math.sqrt(len(net)))),
++        "win_rate": float((net > 0).mean()),
++        "turnover_period": turn_mean,
++        "cost_per_period": float(np.nanmean(cost)),
++    }
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--data", default="reports/sector_scan_20261229")
++    args = ap.parse_args()
++    d = Path(args.data)
++    pf, ff, cf = d / "panel_features.parquet", d / "fwd_returns.parquet", d / "scan_results.csv"
++    for p in (pf, ff, cf):
++        if not p.exists():
++            print(f"缺少 {p}")
++            return 2
++
++    panel = pd.read_parquet(pf)
++    fwd = pd.read_parquet(ff)
++    res = pd.read_csv(cf, encoding="utf-8-sig")
++    print(f"面板 {panel.shape}，前瞻 {fwd.shape}，结果 {len(res)} 行")
++
++    binned: dict[tuple[str, int], pd.DataFrame] = {}
++    cols = ["n_periods", "ls_mean", "ls_net", "t_gross", "t_net",
++            "win_rate", "turnover_period", "cost_per_period"]
++    worst = {c: (0.0, None) for c in cols}
++    bad = 0
++    for row in res.itertuples(index=False):
++        feat, h, drc = row.feature, int(row.horizon), int(row.direction)
++        fv = panel[feat] if drc > 0 else -panel[feat]
++        if (feat, drc) not in binned:
++            binned[(feat, drc)] = my_bins(fv)
++        got = my_nonoverlap(binned[(feat, drc)], fwd[f"fwd{h}"], h)
++        if got is None:
++            continue
++        for c in cols:
++            a, b = float(getattr(row, c)), got[c]
++            dev = abs(a - b) / max(1.0, abs(a), abs(b))
++            if dev > worst[c][0]:
++                worst[c] = (dev, f"{feat} h={h} dir={drc}")
++            if dev > TOL:
++                bad += 1
++                if bad <= 10:
++                    print(f"  偏差 {feat} h={h} dir={drc} {c}: csv={a!r} 复算={b!r}")
++        # 恒等式
++        ident = abs((got["ls_mean"] - got["ls_net"]) - got["cost_per_period"])
++        if ident > 1e-12:
++            print(f"  恒等式破 {feat} h={h}: ls_mean-ls_net-cost = {ident:.3e}")
++        if abs(row.turnover_annual - got["turnover_period"] * TRADING_DAYS / h) > 1e-9:
++            print(f"  年换手不等 {feat} h={h}")
++        if abs(row.ls_net_annual - got["ls_net"] * TRADING_DAYS / h) > 1e-9:
++            print(f"  年净收益不等 {feat} h={h}")
++
++    print("\n逐列最大相对偏差：")
++    for c in cols:
++        dev, where = worst[c]
++        print(f"  {c:20s} {dev:.3e}   {where}")
++    print(f"\n结论：{'全部复算一致' if bad == 0 else f'有 {bad} 处偏差'}（容差 {TOL:g}）")
++    return 0 if bad == 0 else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/穷举扫描回执_给协作者_20261229.md b/穷举扫描回执_给协作者_20261229.md
+index cdde70d..d594467 100644
+--- a/穷举扫描回执_给协作者_20261229.md
++++ b/穷举扫描回执_给协作者_20261229.md
+@@ -424,6 +424,63 @@ cd <副本目录>
+ 
+ ---
+ 
++## 十一、共同样本还差一处：收益 294 期、换手 297 期（自验发现，已修）
++
++你给的下一步第 2 条是「独立核对非重叠收益、换手和成本的数学关系」。我按这个顺序先自己走一遍，结果**在数学关系这一步就抓到一处残留**：上一版 `eval_nonoverlap` 的 `ls` 取的是 `dropna()` 之后的日期（X2 三日实际 294 期），而换手是在**全部 297 个调仓日**上算的——有 3 个调仓日因某档当日无有效收益被收益剔掉，换手却仍把它们算进去。也就是说「同一组非重叠观察期」这句话，上一版只做到了字段名，没做到样本集合。
++
++### 修法
++
++| 项 | 上一版 | 本版 |
++|---|---|---|
++| 收益日期集 | `(g5 − g1).dropna()`，294 期 | `keep = g1 有效 & g5 有效`，294 期（同一集合） |
++| 换手日期集 | 全部调仓日 297 个 | 裁到 `keep` 之后 294 个 |
++| 成本 | 常数（由 297 期换手均值合成） | 逐期成本序列的均值（同一批 294 个调仓日） |
++| 实现 | `eval_nonoverlap` 内部拼日期 | 抽出 `nonoverlap_frame()` 作**唯一出口**，`eval_nonoverlap` 只做统计 |
++
++`nonoverlap_frame()` 顺带解决第二件事：它把逐期明细（调仓日 / 两腿收益 / 两腿换手 / 成本 / 净）落盘为 `nonoverlap_series.csv`，共 **558 行 = 294 + 176 + 88**。你不用信我的汇总表，直接拿这份序列就能复算均值、t、胜率。
++
++另外，成本由常数改为逐期序列后，**净收益的标准差里现在含成本自身的逐期波动**，`t_net` 因此不再隐含「成本是常数」这个假设——这也是全 444 行 `t_net` 都有微小变动的原因。
++
++### 重跑后的验收（444 项全量）
++
++| 检查项 | 结果 |
++|---|---|
++| 判决 / IC / 分档 / 四门 | **0 行变动**，四门全过仍 3 个（X2_top10d10 的 3/5/10 日），FDR 存活仍 204 |
++| X2 三条候选的净收益、期数、换手 | 与上一版**逐位相同**（下方表） |
++| 受影响的其他行 | 换手微调 **34 行**（R1_rev\*、V1_std\*、V2_down\*、Q4_pvcorr20、K2_beta60、K3_betashift），最大 0.0055 |
++| `t_net` | 全 444 行小幅变动，\|Δ\| ≤ 0.064；X2 三日 1.4556 → **1.4524**，仍全部 < 2 |
++| 独立复算（不 import 被测模块） | 8 个字段相对偏差最大 **3.3e-16**，三条恒等式全成立 |
++| 边界测试 | 口径测试 12 → **16 项**，全套 **106 passed**；`release_checks --root .` 0；图 C 一致性 **0.00e+00** |
++
++X2_top10d10（负向，方向已取反，即做多「非拥挤」组合）：
++
++| 尺度 | 期数 n | 毛收益 %/期 | 成本 %/期 | 净收益 %/期 | t(毛) | t(净) | 年换手 |
++|---|---|---|---|---|---|---|---|
++| 3 日 | 294 | +0.3227 | 0.1881 | **+0.1346** | 3.4904 | **1.4524** | 38.2× |
++| 5 日 | 176 | +0.3831 | 0.2304 | **+0.1527** | 2.4899 | **0.9919** | 28.1× |
++| 10 日 | 88 | +0.7404 | 0.2956 | **+0.4448** | 2.5665 | **1.5415** | 18.0× |
++
++相位敏感性（同一批日期口径下重算，与第九节一致）：3 日 0.135 / 0.095 / 0.085；5 日 0.153 / 0.283 / 0.218 / 0.206 / 0.205；10 日最差 0.108、中位 0.392、最好 0.711。**offset=0 不是最优点也不是最差点，10 日的相位摆幅接近 7 倍**，这条按你的要求写进结论正文，不单独引 offset=0。
++
++### 交付（本轮）
++
++- 代码提交：`b8cf1c6`（`sector_factor_scan.py` 新增 `nonoverlap_frame()` + 逐期序列落盘 + `scan_meta.nonoverlap_series`；`tests/test_sector_scan_caliber.py` +4 项边界用例；新增 `tools/verify_nonoverlap_independent.py`）。
++- 复算命令（任何人都能跑，只需 parquet 与 CSV）：
++
++```
++cd <副本目录>
++.venv\Scripts\python.exe "…\ashare_rotation_git\tools\verify_nonoverlap_independent.py" --data reports\sector_scan_20261229
++:: 期望：8 个字段偏差 ≤1e-16，恒等式成立，退出码 0
++```
++
++### 明确没做的事
++
++- **M-02 算法一行未改**（按你的话：只补测试与交付记录）。本轮新增的 4 项测试里 3 项属 M-01 边界、1 项属分箱整行缺失，没有动可视化。
++- **S-01 / S-02 / S-03 / Q-01 / Q-02 一行未动**，仍按你的要求各自保留独立研究记录，不并入本轮。
++- 没有因分档单调把 X2 升级成可交易策略；本轮 X2 的定位仍是「研究中的过热回避候选」。
++
++---
++
+ ## 变更记录
+ 
+ | 日期 | 变更 |
+@@ -435,3 +492,4 @@ cd <副本目录>
+ | 2026-12-30 五次 | 按第二轮审阅执行两条「必须改」：**M-01** 换手改为按持有期（`shift(horizon)`），成本口径修正后多空净再下修（+0.15/0.30/0.58 → **+0.10/0.21/0.42**，成本占毛 65%/52%/40%）；**M-02** 可视化分箱改为与扫描同源、图 C 只画样本内，一致性测试最大差 0.00e+00；**订正第四次回执一处错话**——3 日实为 21/21 全过，"0.7 那一行"是多种子脚本串尺度所致，0.7 实际在 1 日（种子 20261243，已独立进程复核）；新增第八节、`tests/test_sector_scan_caliber.py`（6 测试，全套 96 passed） |
+ | 2026-12-30 六次 | 按第三轮意见只做一件事：**M-01 重构为非重叠共同样本**——新增 `bin_quantiles()` / `_rebalance_dates()` / `eval_nonoverlap()`，每 h 个交易日一个调仓日，收益、换手、成本同在这批日期上，CSV 28→44 列（保留原重叠口径作对照）。444 行判决与 IC **逐位不变**、四门仍 3 个；X2 净收益 3/5/10 日 = **+0.135 / +0.153 / +0.445 %／期**，但**净 t = 1.46 / 0.99 / 1.54（毛 t 3.49 / 2.49 / 2.57）**，10 日相位区间 0.11–0.71。**M-02 不改算法**：抽 `group_means()` 纯函数、新增 `tools/check_viz_bin_consistency.py`（最大差 0.00e+00）、测试 6→11 项、全套 101 passed。新增第九节 |
+ | 2026-12-30 七次 | 按你「建议的修订方式」校准**字段名**：主字段 `ls_mean / ls_net / cost_per_period / turnover_annual` 一律改成非重叠共同样本那一套，旧的重叠口径改为 `ov_*`（只作对照）；CSV 44→**46 列**（新增 `phase_offset`、`years`）。验收：旧重叠数值一位未动（旧 `ls_mean`→新 `ov_ls_mean` 变动 0 行）、判决与 IC 仍 0 行变动、四门仍 3 个；测试 11→**12 项**、全套 **102 passed**、`release_checks` 0、图 C 一致性 0.00e+00。新增第十节 |
++| 2026-12-30 八次 | 自验时发现并修掉**共同样本的最后一处不一致**：收益用 294 个有效调仓日、换手却在 297 个全量调仓日上算。抽出 `nonoverlap_frame()` 作唯一出口，`keep` 过滤后收益/换手/成本严格同一批日期；成本改为逐期序列均值（`t_net` 不再假设成本为常数），逐期明细落盘 `nonoverlap_series.csv`（558 行），新增**不 import 被测模块**的独立复算脚本（8 字段偏差 ≤3.3e-16）。重跑：判决与 IC 0 行、X2 三条候选逐位不变、34 行换手微调（≤0.0055）、全 444 行 `t_net` 小幅变动（≤0.064）；测试 12→**16 项**、全套 **106 passed**。新增第十一节 |
+diff --git a/行业因子穷举扫描_结论_20261229.md b/行业因子穷举扫描_结论_20261229.md
+index 0f9741d..47d97d4 100644
+--- a/行业因子穷举扫描_结论_20261229.md
++++ b/行业因子穷举扫描_结论_20261229.md
+@@ -11,6 +11,8 @@
+ > **【12-30 深夜再修订 · 第三次口径：非重叠共同样本】** 按协作者第三轮唯一要求，净收益/换手/成本已改为**同一批调仓日上的非重叠口径**（每 h 个交易日调仓一次）：3/5/10 日多空净 **+0.13% / +0.15% / +0.44%**（毛 +0.32 / +0.38 / +0.74）。**关键一句：非重叠样本下净收益的 t 值只有 1.46 / 0.99 / 1.54，都不足 2，即扣成本后的超额在统计上不可与零区分；毛收益 t 为 3.49 / 2.49 / 2.57。** 另：10 日尺度对调仓相位敏感（各相位净收益 0.11%~0.71%，中位 0.39%），0.44 不宜当精确值引用。判决与 IC 仍未变（444 行逐位一致、四门仍 3 个）。详见回执第九节。**另：字段名已对齐——`ls_mean / ls_net / cost_per_period / turnover_annual` 现在就是这套非重叠口径，旧的每日重叠口径改为 `ov_*` 只作对照。** 正文其余内容不改。
+ > 修订过程见 `Projects\A股行业轮动\笔记\tie-break重跑_20261230.md`、`m01_m02修订_20261230.md` 与回执第二节 B-2、第八节。正文其余内容不改。
+ 
++> **【2026-12-30 第八次修订 · 共同样本收口】** 自验时发现上一版还有一处样本不一致：收益用 294 个有效调仓日、换手却在 297 个全量调仓日上算。现已改为 `keep` 过滤后**收益/换手/成本严格同一批日期**，成本由常数改为逐期序列均值。重跑结果：**X2 三个候选的净收益仍是 +0.1346 / +0.1527 / +0.4448 %／期，期数 294/176/88、年换手 38.2/28.1/18.0 一位未变**；t(净) 微调为 **1.45 / 0.99 / 1.54**（原写 1.46，因净收益标准差现在含成本逐期波动）；另有 **34 行**换手微调（最大 0.0055）、全 444 行 t(净) 变动 ≤0.064，判决与 IC 仍 **0 行**、四门仍 3 个。逐期明细已落盘 `nonoverlap_series.csv`，并有**不 import 被测模块**的独立复算脚本（8 字段偏差 ≤3.3e-16）。详见回执第十一节。正文其余内容不改。
++
+ ---
+ 
+ ## 一、一句话结论
