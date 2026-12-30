@@ -40,6 +40,9 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
+# 12-30 修正（协作者 M-02）：分箱必须与扫描脚本共用同一套实现，否则图 C 与门4 各说一套。
+from sector_factor_scan import SPLIT, TIE_SEED, random_tiebreak_rank
+
 BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / "reports" / "sector_scan_20261229"
 OUT_HTML = DATA_DIR / "scan_report.html"
@@ -110,18 +113,20 @@ def fig_groups(panel: pd.DataFrame, fwd: pd.DataFrame, picks: pd.DataFrame) -> g
     for _, row in picks.iterrows():
         feat, h, d = row["feature"], int(row["horizon"]), int(row["direction"])
         f = panel[feat] if d > 0 else -panel[feat]
-        fr = f.rank(axis=1, na_option="keep")
-        cnt = fr.notna().sum(axis=1).replace(0, np.nan)
-        pct = fr.div(cnt, axis=0)
+        # 与扫描脚本完全同源的分箱：固定种子随机 tie-break，不是平均秩
+        fr_eq = random_tiebreak_rank(f, TIE_SEED)
+        cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
+        pct = fr_eq.div(cnt, axis=0)
         q = np.ceil(pct * 5).clip(1, 5).where(pct.notna())
         r = fwd[f"fwd{h}"]
-        means = [float(r.where(q == g).mean(axis=1).mean() * 100) for g in range(1, 6)]
+        is_mask = np.asarray(r.index < SPLIT)   # 门4 只在样本内评估，图 C 同步只画样本内
+        means = [float(r.where(q == g)[is_mask].mean(axis=1).mean() * 100) for g in range(1, 6)]
         fig.add_trace(go.Bar(
             x=["G1(最低)", "G2", "G3", "G4", "G5(最高)"], y=means,
             name=f"{feat} · {h}日 · {'正' if d > 0 else '反'}",
         ))
     fig.update_layout(
-        title="图 C｜头部组合的五分组平均收益（%／期）——看是否单调",
+        title="图 C｜头部组合的五分组平均收益（%／期，样本内）——看是否单调",
         xaxis_title="分组", yaxis_title="平均收益 %",
         barmode="group", height=460, template="plotly_white",
         legend=dict(orientation="h", y=-0.18),

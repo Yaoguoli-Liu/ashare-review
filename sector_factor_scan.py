@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
+r"""
 sector_factor_scan.py —— 行业因子全菜单穷举扫描（穷举法·第 2 步）
 
 【用途】
@@ -49,9 +49,12 @@ sector_factor_scan.py —— 行业因子全菜单穷举扫描（穷举法·第 
        门4 样本内五分组单调（组均值与组序号的秩相关 ≥ 0.8）
    另标：样本外独立期数 < 24 的，一律打「功效不足」标记，不得进下一层。
 
-6. 成本口径：双边 10bp（与 backtest.py 的 cost_bps_per_side=10 一致）。
-   换手 = 多空两腿（Top/底组）相邻期成分变动率；成本 = 两腿换手 × 双边 10bp；
+6. 成本口径：单边 10bp（与 backtest.py 的 cost_bps_per_side=10 一致），一次调仓买卖两趟。
+   换手 = 多空两腿（Top/底组）在"一个持有期"（h 个交易日）内的成分变动率，
+   与 h 日前瞻收益的口径对齐；成本 = 两腿换手 × 单边 10bp × 2；
    年化换手 = 单腿平均换手 × (244/h)。
+   （2026-12-30 修正：原用 shift(1) 的每日换手去扣 h 日收益、再按 244/h 年化，
+     两处口径不一致，成本被低估约 h 倍——协作者 M-01。）
 
 运行：& .venv\Scripts\python.exe sector_factor_scan.py
 预计：3~10 分钟
@@ -172,9 +175,17 @@ def md_table(df: pd.DataFrame, cols: list, floatfmt: str = "{:.4f}") -> str:
 # ----------------------------------------------------------------------------
 # 单个组合评估（rank 与分组由外层预算，避免重复）
 # ----------------------------------------------------------------------------
-def _turnover(membership: pd.DataFrame) -> float:
-    """单腿相邻期成分变动率（0~1）。Top/底组各算一次，用于成本与年化换手。"""
-    prev = membership.shift(1).fillna(False).astype(bool)
+def _turnover(membership: pd.DataFrame, lag: int = 1) -> float:
+    """单腿一个持有期内的成分变动率（0~1）。Top/底组各算一次，用于成本与年化换手。
+
+    12-30 修正（协作者 M-01）：原来固定 shift(1)，算出来是"每日"换手，却拿去扣一个
+    h 日持有期的收益、再按 252/h 年化——两个口径对不上，成本被系统性低估（约 h 倍）。
+    现改为 shift(lag)，lag = horizon，得到"一个持有期内换掉的比例"：
+      - 每期成本 = 该期换手 × 单边费率 × 2（买卖各一次）
+      - 年化换手 = 每期换手 × (252 / h)
+    在"每 h 日调仓"与"每日滚动建仓"两种读法下都自洽。
+    """
+    prev = membership.shift(lag).fillna(False).astype(bool)
     overlap = (membership & prev).sum(axis=1)
     size = membership.sum(axis=1).replace(0, np.nan)
     turn = (1.0 - overlap / size).dropna()
@@ -209,9 +220,9 @@ def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int)
     ls = gdf[f"g{N_QUANTILES}"] - gdf["g1"]
     top_excess = gdf[f"g{N_QUANTILES}"] - r.mean(axis=1)
 
-    # 成本：多空两腿换手各自计双边（原只计 Top 腿，会低估约一半）
-    turn_top = _turnover(q == N_QUANTILES)
-    turn_bot = _turnover(q == 1)
+    # 成本：两腿各按"一个持有期内"的换手计，买卖各一次（12-30 修正 M-01，原用每日换手）
+    turn_top = _turnover(q == N_QUANTILES, horizon)
+    turn_bot = _turnover(q == 1, horizon)
     turn_mean = ((turn_top + turn_bot) / 2.0
                  if (np.isfinite(turn_top) and np.isfinite(turn_bot)) else float("nan"))
     turn_annual = turn_mean * (TRADING_DAYS / max(horizon, 1))
