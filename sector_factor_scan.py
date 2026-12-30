@@ -277,6 +277,37 @@ def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
 # ----------------------------------------------------------------------------
 # 主流程
 # ----------------------------------------------------------------------------
+# 分箱并列的打破方式：固定种子随机。种子必须写死，重跑结果才可复现。
+TIE_SEED = 20261230
+
+
+def random_tiebreak_rank(df: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """按行（交易日）排名，并列处用固定种子的随机次序打破，返回 1..n 的秩。
+
+    为什么不用 rank(method="first")：pandas 的 first 按列顺序破并列，而列顺序
+    就是行业代码顺序。对 X2_top10d10 这类整数因子（42% 的行业日为 0），同一天
+    大量并列值会被按代码先后依次塞进最低几档，等于「按代码分档」而不是
+    「按值分档」，给横截面引入了固定偏倚（同一批行业在多数交易日固定落在同一档）。
+    随机 tie-break 后，同值行业中谁落哪一档与代码无关；固定种子保证可复现。
+    """
+    vals = df.to_numpy(dtype="float64", copy=True)
+    n_row = vals.shape[0]
+    n_col = vals.shape[1]
+    out = np.full((n_row, n_col), np.nan, dtype="float64")
+    rng = np.random.default_rng(seed)
+    keys = rng.random((n_row, n_col))
+    for i in range(n_row):
+        v = vals[i]
+        m = np.isfinite(v)
+        if not m.any():
+            continue
+        idx = np.flatnonzero(m)
+        # lexsort 以最后一个键为主键：先按值升序，值相同再按随机键升序
+        order = idx[np.lexsort((keys[i, idx], v[idx]))]
+        out[i, order] = np.arange(1, idx.size + 1, dtype="float64")
+    return pd.DataFrame(out, index=df.index, columns=df.columns)
+
+
 def main() -> int:
     pf = DATA_DIR / "panel_features.parquet"
     ff = DATA_DIR / "fwd_returns.parquet"
@@ -302,8 +333,10 @@ def main() -> int:
             fv = f_raw if direction > 0 else -f_raw
             fr = fv.rank(axis=1, na_option="keep")
             # 分组必须等量：整数型/高度并列的因子（S1_hhll、X2_top10d10 等）用平均秩
-            # 分箱会出现整档空缺（实测空档天数占比最高 100%），故分组另用 first 打破并列。
-            fr_eq = fv.rank(axis=1, method="first", na_option="keep")
+            # 分箱会出现整档空缺（实测空档天数占比最高 100%），故分组另打破并列。
+            # 12-30 修正：原用 method="first"，其并列次序由列顺序（行业代码）决定，
+            # 对 42% 行业日为 0 的 X2 等于「按代码分档」；改为固定种子随机 tie-break。
+            fr_eq = random_tiebreak_rank(fv, TIE_SEED)
             cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
             rk_pct = fr_eq.div(cnt, axis=0)
             q = np.ceil(rk_pct * N_QUANTILES).clip(1, N_QUANTILES).where(rk_pct.notna())
@@ -391,6 +424,7 @@ def main() -> int:
         "min_oos_periods": MIN_OOS_PERIODS,
         "cost_bps_per_side": COST_BPS_PER_SIDE,
         "nw_lag": "h-1",
+        "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
     }
     (DATA_DIR / "scan_meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
