@@ -41,7 +41,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 # 12-30 修正（协作者 M-02）：分箱必须与扫描脚本共用同一套实现，否则图 C 与门4 各说一套。
-from sector_factor_scan import SPLIT, TIE_SEED, random_tiebreak_rank
+from sector_factor_scan import SPLIT, bin_quantiles
 
 BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / "reports" / "sector_scan_20261229"
@@ -108,19 +108,25 @@ def fig_cum_ic(panel: pd.DataFrame, fwd: pd.DataFrame, picks: pd.DataFrame) -> g
     return fig
 
 
+def group_means(f: pd.DataFrame, r: pd.DataFrame, is_mask, n_bins: int = 5) -> list[float]:
+    """图 C 的分档平均收益（%／期）：分箱走 bin_quantiles，只在 is_mask 指定的日期上取值。
+
+    单独抽成函数是为了能被测试直接调用——图上的五根柱子与扫描写进 CSV 的 gr1..gr5
+    必须是同一套代码算出来的，否则表和图会各说一套（协作者 M-02 的原话）。
+    """
+    q = bin_quantiles(f, n_bins)
+    return [float(r.where(q == g)[is_mask].mean(axis=1).mean() * 100)
+            for g in range(1, n_bins + 1)]
+
+
 def fig_groups(panel: pd.DataFrame, fwd: pd.DataFrame, picks: pd.DataFrame) -> go.Figure:
     fig = go.Figure()
     for _, row in picks.iterrows():
         feat, h, d = row["feature"], int(row["horizon"]), int(row["direction"])
         f = panel[feat] if d > 0 else -panel[feat]
-        # 与扫描脚本完全同源的分箱：固定种子随机 tie-break，不是平均秩
-        fr_eq = random_tiebreak_rank(f, TIE_SEED)
-        cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
-        pct = fr_eq.div(cnt, axis=0)
-        q = np.ceil(pct * 5).clip(1, 5).where(pct.notna())
         r = fwd[f"fwd{h}"]
         is_mask = np.asarray(r.index < SPLIT)   # 门4 只在样本内评估，图 C 同步只画样本内
-        means = [float(r.where(q == g)[is_mask].mean(axis=1).mean() * 100) for g in range(1, 6)]
+        means = group_means(f, r, is_mask)
         fig.add_trace(go.Bar(
             x=["G1(最低)", "G2", "G3", "G4", "G5(最高)"], y=means,
             name=f"{feat} · {h}日 · {'正' if d > 0 else '反'}",

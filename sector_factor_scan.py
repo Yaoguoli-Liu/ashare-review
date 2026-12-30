@@ -76,6 +76,8 @@ COST_BPS_PER_SIDE = 10.0
 N_QUANTILES = 5
 FDR_Q = 0.10
 TRADING_DAYS = 244
+# 分箱并列的打破方式：固定种子随机。种子必须写死，重跑结果才可复现。
+TIE_SEED = 20261230
 
 
 # ----------------------------------------------------------------------------
@@ -258,6 +260,94 @@ def eval_combo(fr: pd.DataFrame, q: pd.DataFrame, r: pd.DataFrame, horizon: int)
     }
 
 
+def bin_quantiles(df: pd.DataFrame, n_quantiles: int = N_QUANTILES,
+                  seed: int = TIE_SEED) -> pd.DataFrame:
+    """把特征矩阵分成 1..n 等量档（1 = 最低值）。分箱的唯一实现，扫描与可视化共用。
+
+    整数型因子（X2_top10d10 有 42% 行业日为 0）单日大量并列，平均秩会把一整档摊平、
+    甚至整档空缺；这里用固定种子随机 tie-break，让同值的行业被均匀铺进相邻档。
+    """
+    fr_eq = random_tiebreak_rank(df, seed)
+    cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
+    rk_pct = fr_eq.div(cnt, axis=0)
+    return np.ceil(rk_pct * n_quantiles).clip(1, n_quantiles).where(rk_pct.notna())
+
+
+def _rebalance_dates(r: pd.DataFrame, horizon: int, offset: int = 0) -> pd.DatetimeIndex:
+    """非重叠调仓日：在"有前瞻收益的日期"里，从 offset 起每隔 horizon 个交易日取一个。
+
+    offset 决定相位（0..h-1）。相位会影响哪几天被选中，所以报告里要给出各相位的范围。
+    """
+    valid = r.index[r.notna().any(axis=1)]
+    if len(valid) <= horizon:
+        return pd.DatetimeIndex([])
+    return valid[offset::horizon]
+
+
+def eval_nonoverlap(q: pd.DataFrame, r: pd.DataFrame, horizon: int,
+                    offset: int = 0) -> dict:
+    """非重叠 h 日持有策略：每 h 个交易日调仓一次，收益 / 换手 / 成本同在一个样本上。
+
+    与 eval_combo 的区别（这是协作者 M-01 要求的"共同样本口径"）：
+      - eval_combo 的 ls 是"每天开一个新仓、持有 h 天"的重叠均值，成本却是按一个
+        持有期收的——两者样本不同；
+      - 这里只在调仓日上取值，每期收益是 [t, t+h] 的真实持有收益，相邻两期不重叠，
+        换手是相邻两个调仓日的成分差异，成本逐期扣。n 就是真实期数，不再除以 h 估算。
+    首期按"从空仓建仓"处理：两腿换手各记 1.0（满仓买入），故首期成本偏高，属保守。
+    """
+    reb = _rebalance_dates(r, horizon, offset)
+    n_reb = len(reb)
+    if n_reb < 8:
+        return {}
+    sub_q = q.reindex(index=reb, columns=r.columns)
+    sub_r = r.reindex(index=reb, columns=r.columns)
+
+    g_ret = pd.DataFrame({f"g{k}": sub_r.where(sub_q == k).mean(axis=1)
+                          for k in range(1, N_QUANTILES + 1)})
+    ls = (g_ret[f"g{N_QUANTILES}"] - g_ret["g1"]).dropna()
+    if len(ls) < 8:
+        return {}
+
+    turn = {}
+    for g in (N_QUANTILES, 1):
+        m = (sub_q == g).fillna(False).astype(bool)
+        prev = m.shift(1).fillna(False).astype(bool)
+        overlap = (m & prev).sum(axis=1)
+        size = m.sum(axis=1).replace(0, np.nan)
+        turn[g] = float((1.0 - overlap / size).dropna().mean())
+    turn_mean = (turn[N_QUANTILES] + turn[1]) / 2.0
+    cost_per_period = (turn[N_QUANTILES] + turn[1]) * (COST_BPS_PER_SIDE / 10000.0) * 2.0
+
+    net = ls - cost_per_period
+    n = int(len(net))
+    net_mean = float(net.mean())
+    net_std = float(net.std(ddof=1)) if n > 1 else float("nan")
+    t_net = net_mean / (net_std / np.sqrt(n)) if (np.isfinite(net_std) and net_std > 0) else float("nan")
+    dur = (ls.index[-1] - ls.index[0]).days
+    n_per_year = TRADING_DAYS / max(horizon, 1)
+
+    is_net = net[net.index < SPLIT]
+    oos_net = net[net.index >= SPLIT]
+    return {
+        "no_n": n,
+        "no_offset": offset,
+        "no_years": round(dur / 365.25, 2),
+        "no_ls_mean": float(ls.mean()),
+        "no_ls_net": net_mean,
+        "no_ls_net_annual": net_mean * n_per_year,
+        "no_t_gross": float(ls.mean() / (ls.std(ddof=1) / np.sqrt(len(ls)))) if len(ls) > 1 and ls.std(ddof=1) > 0 else float("nan"),
+        "no_t_net": float(t_net),
+        "no_win": float((net > 0).mean()),
+        "no_turnover_period": turn_mean,
+        "no_turnover_annual": turn_mean * n_per_year,
+        "no_cost_per_period": cost_per_period,
+        "no_is_net": float(is_net.mean()) if len(is_net) else float("nan"),
+        "no_oos_net": float(oos_net.mean()) if len(oos_net) else float("nan"),
+        "no_is_n": int(len(is_net)),
+        "no_oos_n": int(len(oos_net)),
+    }
+
+
 def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
     """四道门判定，返回 (是否全过, 淘汰原因)。"""
     reasons = []
@@ -288,10 +378,6 @@ def verdict(row: dict, crit_t: float) -> tuple[bool, str]:
 # ----------------------------------------------------------------------------
 # 主流程
 # ----------------------------------------------------------------------------
-# 分箱并列的打破方式：固定种子随机。种子必须写死，重跑结果才可复现。
-TIE_SEED = 20261230
-
-
 def random_tiebreak_rank(df: pd.DataFrame, seed: int) -> pd.DataFrame:
     """按行（交易日）排名，并列处用固定种子的随机次序打破，返回 1..n 的秩。
 
@@ -342,20 +428,16 @@ def main() -> int:
 
         for direction in (1, -1):
             fv = f_raw if direction > 0 else -f_raw
+            # IC 仍走平均秩（与图 B 一致）；分箱走共享的 bin_quantiles（固定种子随机 tie-break）
             fr = fv.rank(axis=1, na_option="keep")
-            # 分组必须等量：整数型/高度并列的因子（S1_hhll、X2_top10d10 等）用平均秩
-            # 分箱会出现整档空缺（实测空档天数占比最高 100%），故分组另打破并列。
-            # 12-30 修正：原用 method="first"，其并列次序由列顺序（行业代码）决定，
-            # 对 42% 行业日为 0 的 X2 等于「按代码分档」；改为固定种子随机 tie-break。
-            fr_eq = random_tiebreak_rank(fv, TIE_SEED)
-            cnt = fr_eq.notna().sum(axis=1).replace(0, np.nan)
-            rk_pct = fr_eq.div(cnt, axis=0)
-            q = np.ceil(rk_pct * N_QUANTILES).clip(1, N_QUANTILES).where(rk_pct.notna())
+            q = bin_quantiles(fv)
 
             for h in horizons:
                 res = eval_combo(fr, q, fwd[f"fwd{h}"], h)
                 if res is None:
                     continue
+                # 重叠口径（门1-3 与历史可比）之后再补一套非重叠策略口径（M-01 要求）
+                res.update(eval_nonoverlap(q, fwd[f"fwd{h}"], h))
                 res.update({"feature": feat, "horizon": h, "direction": direction})
                 rows.append(res)
 
@@ -382,7 +464,10 @@ def main() -> int:
             "t_is", "t_oos", "t_all", "p_raw", "p_fdr_pass",
             "ic_is", "ic_oos", "ic_mean", "ic_ir", "ic_pos_ratio", "monotonic",
             "gr1", "gr2", "gr3", "gr4", "gr5", "top_excess", "ls_mean", "ls_net",
-            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods"]
+            "turnover_period", "turnover_annual", "n_obs", "n_oos_periods",
+            "no_n", "no_offset", "no_years", "no_ls_mean", "no_ls_net", "no_ls_net_annual",
+            "no_t_gross", "no_t_net", "no_win", "no_turnover_period", "no_turnover_annual",
+            "no_cost_per_period", "no_is_net", "no_oos_net", "no_is_n", "no_oos_n"]
     res[cols].to_csv(DATA_DIR / "scan_results.csv", index=False, encoding="utf-8-sig")
 
     passed = res[res["pass_all"]]
@@ -436,6 +521,7 @@ def main() -> int:
         "cost_bps_per_side": COST_BPS_PER_SIDE,
         "nw_lag": "h-1",
         "bin_tiebreak": f"random(fixed_seed={TIE_SEED})",
+        "nonoverlap": f"fixed_phase(offset=0, step=h); cost per period on same sample; entry charged as full turnover",
     }
     (DATA_DIR / "scan_meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
